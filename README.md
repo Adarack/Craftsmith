@@ -45,10 +45,11 @@ It never changes anything on its own. Every change is a job you click.
 
 1. **Make a Crafty account for Craftsmith.** Don't use a superuser. Crafty's *superMFA* setting blocks
    superuser credentials that didn't log in with MFA.
-   - Create a role with every server you want managed. Give it at least the **Commands**, **Backup**,
-     **Logs** and **Config** permissions.
+   - Create a role with every server you want managed. Give it the **Commands** (start, stop,
+     restart) and **Backup** (run, list and restore backups) permissions. Nothing else is needed.
    - Create a user `craftsmith` that has the role but is not a superuser.
-   - Log in as that user, open *Account → API Keys*, and create a key. Turn on the permissions above.
+   - Log in as that user, open *Account → API Keys*, and create a key with those two permissions
+     (not *full access*).
 2. **Check Crafty's backup settings.** Each server needs a backup configured in Crafty, with *shutdown
    during backup* turned **off**. With it on, Crafty 4.11's backup thread crashes.
 3. **Deploy it.** Use `compose.example.yml` and fill in `.env`:
