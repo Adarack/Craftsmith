@@ -1,0 +1,211 @@
+"""Inventory + update lookups -> a per-server plan for a target Minecraft version."""
+import os, re, time
+from concurrent.futures import ThreadPoolExecutor
+
+import config, crafty, inventory, sources, store
+
+_mr_ident = {}  # sha1 -> modrinth identity (or None), kept for the process lifetime
+
+
+def disabled_dir(sid):
+    return os.path.join(config.DATA_DIR, "disabled", sid)
+
+
+def list_servers():
+    out = []
+    for s in crafty.servers():
+        if not str(s.get("type", "")).startswith("minecraft-java"):
+            continue
+        out.append(s)
+    return out
+
+
+def server_dir(s):
+    return config.map_path(s.get("path") or "")
+
+
+def _jar_path(s):
+    return os.path.join(server_dir(s), s.get("executable") or "")
+
+
+def _norm(v):
+    v = (v or "").strip().lower()
+    v = re.sub(r"^v", "", v)
+    return re.split(r"[\s+(]", v)[0]
+
+
+def _identify(sid, sdir, plugs):
+    links = store.links()
+    pp_hash, pp_name = inventory.pluginportal_map(sdir)
+    unknown = [p["hashes"]["sha1"] for p in plugs if p["hashes"]["sha1"] not in _mr_ident]
+    if unknown:
+        try:
+            found = sources.modrinth_identify(unknown)
+            for h in unknown:
+                _mr_ident[h] = found.get(h)
+        except Exception:
+            pass
+    for p in plugs:
+        n = p["name"].lower()
+        mr = _mr_ident.get(p["hashes"]["sha1"])
+        if n in links:
+            p["source"], p["ref"], p["how"] = links[n][0], links[n][1], "set by you"
+        elif mr:
+            p["source"], p["ref"], p["how"] = "modrinth", mr["project"], "file hash"
+            p["source_version"] = mr["version"]
+            p["source_version_id"] = mr["version_id"]
+        elif n in sources.KNOWN:
+            p["source"], p["ref"], p["how"] = sources.KNOWN[n][0], sources.KNOWN[n][1], "built-in"
+        elif p["hashes"]["sha256"] in pp_hash:
+            p["source"], p["ref"], p["how"] = pp_hash[p["hashes"]["sha256"]] + ("PluginPortal",)
+        elif n in pp_name:
+            p["source"], p["ref"], p["how"] = pp_name[n] + ("PluginPortal (by name)",)
+        else:
+            p["source"], p["ref"], p["how"] = None, None, None
+    return plugs
+
+
+def overview(s):
+    """Everything about one server that doesn't need update lookups (cheap except hashing)."""
+    sid = s["server_id"]
+    sdir = server_dir(s)
+    o = {"id": sid, "name": s.get("server_name"), "dir": sdir, "port": s.get("server_port"),
+         "executable": s.get("executable"), "update_url": s.get("executable_update_url") or "",
+         "update_watcher": bool(s.get("update_watcher")), "auto_start": bool(s.get("auto_start")),
+         "dir_ok": os.path.isdir(sdir)}
+    try:
+        o["running"] = crafty.is_running(sid)
+    except Exception as e:
+        o["running"], o["crafty_error"] = None, str(e)
+    if not o["dir_ok"]:
+        o["error"] = f"server folder {sdir} isn't mounted in this container"
+        return o
+    o["jar"] = inventory.identify_jar(_jar_path(s))
+    o["kind"] = inventory.server_kind(o["jar"])
+    plugs = inventory.plugins(sdir)
+    o["plugins"] = _identify(sid, sdir, plugs)
+    o["duplicates"] = inventory.duplicates(plugs)
+    o["health"] = inventory.log_health(sdir)
+    dd = disabled_dir(sid)
+    o["disabled"] = sorted(f for f in os.listdir(dd) if f.endswith(".jar")) if os.path.isdir(dd) else []
+    o["holds"] = store.holds(sid)
+    o["job"] = store.active_job(sid)
+    return o
+
+
+def _lookup(p, kind, mc):
+    try:
+        return sources.latest(p["source"], p["ref"], kind, mc, p.get("source_version_id")), None
+    except Exception as e:
+        return None, str(e)
+
+
+def _is_current(p, cand):
+    if not cand:
+        return False
+    if p.get("source_version_id") and cand.get("version_id") == p["source_version_id"]:
+        return True
+    for k, v in (cand.get("hashes") or {}).items():
+        if v and p["hashes"].get(k) == v.lower():
+            return True
+    if cand.get("build") and re.search(r"\bb%s\b" % cand["build"], p.get("version") or ""):
+        return True
+    cv, iv = _norm(cand.get("version")), _norm(p.get("version"))
+    # "1.7.3" (source) vs "1.7.3-b131" (plugin.yml): same release with a build suffix
+    return bool(cv and (cv == iv or iv.startswith(cv + "-")))
+
+
+def mc_options(o):
+    j = o.get("jar") or {}
+    proj = j.get("project")
+    if proj not in sources.FILL_PROJECTS:
+        return []
+    vs = sources.fill_versions(proj)
+    cur = j.get("mc") or j.get("version")
+    if proj in sources.PROXIES or not cur:
+        return vs
+    return [v for v in vs if sources.mc_tuple(v) >= sources.mc_tuple(cur)]
+
+
+def plan(s, target=None):
+    """Overview + server-jar candidate + per-plugin status for a target MC version."""
+    o = overview(s)
+    if o.get("error"):
+        return o
+    j, kind = o["jar"], o["kind"]
+    proxy = kind in sources.PROXIES
+    cur_mc = j.get("mc")
+    target = target or (j.get("version") if proxy else cur_mc)
+    o["target"] = target
+    o["mc_change"] = bool(not proxy and cur_mc and target and target != cur_mc)
+    o["blockers"], o["hard_blockers"], o["warnings"] = [], [], []
+
+    if not proxy and cur_mc and target and sources.mc_tuple(target) < sources.mc_tuple(cur_mc):
+        o["hard_blockers"].append(f"{target} is older than {cur_mc}. Minecraft can't load a world in an older version.")
+
+    try:
+        o["mc_options"] = mc_options(o)
+    except Exception as e:
+        o["mc_options"], o["warnings"] = [], o["warnings"] + [f"Couldn't list versions: {e}"]
+
+    # server jar
+    o["server_update"] = None
+    if j.get("project") in sources.FILL_PROJECTS and target:
+        try:
+            cand = sources.fill_latest(j["project"], target)
+            if cand and not (cand["build"] == j.get("build") and not o["mc_change"]):
+                o["server_update"] = cand
+            if not cand:
+                o["hard_blockers"].append(f"No {j['project']} build exists for {target}.")
+        except Exception as e:
+            o["warnings"].append(f"Couldn't look up {j['project']} builds: {e}")
+    elif j.get("project"):
+        o["warnings"].append(f"{j['project']} jars aren't updated by Craftsmith (only Paper, Folia, Velocity, Waterfall).")
+
+    # plugins
+    mc = None if proxy else target
+    holds = o["holds"]
+    todo = [p for p in o["plugins"] if p.get("source") and p["name"].lower() not in holds]
+    with ThreadPoolExecutor(8) as ex:
+        results = dict(zip([p["file"] for p in todo], ex.map(lambda p: _lookup(p, kind, mc), todo)))
+    for p in o["plugins"]:
+        if p["name"].lower() in holds:
+            p["status"] = "held"
+            continue
+        if not p.get("source"):
+            p["status"] = "unknown"
+            continue
+        cand, err = results.get(p["file"], (None, None))
+        p["candidate"] = cand
+        if err:
+            p["status"], p["error"] = "error", err
+        elif not cand:
+            p["status"] = "no_compatible"
+        elif _is_current(p, cand):
+            p["status"] = "current"
+        elif not cand.get("url"):
+            p["status"] = "manual"  # newer version exists but can't be downloaded automatically
+        else:
+            p["status"] = "update"
+
+    if o["mc_change"]:
+        for p in o["plugins"]:
+            if p["status"] == "no_compatible":
+                users = [q["name"] for q in o["plugins"] if p["name"].lower() in [d.lower() for d in q.get("depend", [])]]
+                o["blockers"].append(f"{p['name']}: no version declares support for {target}"
+                                     + (f" (needed by {', '.join(users)})" if users else ""))
+            elif p["status"] in ("unknown", "error"):
+                o["warnings"].append(f"{p['name']}: can't check {target} support ({p.get('error') or 'source unknown'}).")
+            elif p["status"] == "held":
+                o["warnings"].append(f"{p['name']} is held, so it stays at {p['version']} on {target}.")
+            elif p.get("candidate", {}) and p["candidate"].get("compat") == "unknown":
+                o["warnings"].append(f"{p['name']}: its source doesn't say which Minecraft versions it supports.")
+    if o["update_url"] and not proxy:
+        m = re.search(r"/(\d+(?:\.\d+)+)/?", o["update_url"])
+        if "latest" in o["update_url"].lower() or not m:
+            o["warnings"].append("Crafty's own Update button for this server downloads the newest Paper "
+                                 "(it may jump Minecraft versions). Use Craftsmith to update instead.")
+    o["counts"] = {k: sum(1 for p in o["plugins"] if p.get("status") == k)
+                   for k in ("update", "current", "no_compatible", "unknown", "held", "error", "manual")}
+    o["checked"] = time.time()
+    return o

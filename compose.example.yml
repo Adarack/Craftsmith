@@ -1,0 +1,24 @@
+# Craftsmith next to Crafty Controller. Copy to docker-compose.yml, put secrets in .env.
+services:
+  craftsmith:
+    image: ghcr.io/adarack/craftsmith:latest
+    container_name: craftsmith
+    restart: unless-stopped
+    # Same owner as the Crafty server files, so swapped jars keep their owner.
+    user: "${PUID:-1000}:${PGID:-100}"
+    ports:
+      - "${PORT:-8585}:8585"
+    environment:
+      - TZ=${TZ:-UTC}
+      - CRAFTY_URL=${CRAFTY_URL:?set CRAFTY_URL in .env}        # e.g. https://192.168.1.10:8443
+      - CRAFTY_TOKEN=${CRAFTY_TOKEN:?set CRAFTY_TOKEN in .env}  # API key of a non-superuser Crafty account
+      - CRAFTY_VERIFY_TLS=${CRAFTY_VERIFY_TLS:-false}
+      - CHECK_INTERVAL_HOURS=${CHECK_INTERVAL_HOURS:-12}
+      - ALLOW_PRERELEASE=${ALLOW_PRERELEASE:-false}
+      - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL:-}
+      - GITHUB_TOKEN=${GITHUB_TOKEN:-}
+    volumes:
+      - ${DATA_PATH:-./data}:/data
+      # Mount Crafty's servers folder at the SAME path Crafty uses inside its container,
+      # so the server paths Crafty reports work here unchanged.
+      - ${CRAFTY_SERVERS:?set CRAFTY_SERVERS in .env}:/crafty/servers

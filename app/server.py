@@ -1,0 +1,251 @@
+"""Craftsmith web UI + JSON API (stdlib http.server)."""
+import json, os, re, threading, time, traceback, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import config, crafty, jobs, net, planner, sources, store
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_plans = {}  # (sid, target) -> (time, plan)
+_plans_lock = threading.Lock()
+PLAN_TTL = 600
+
+
+def get_server(sid):
+    if not re.fullmatch(r"[a-z0-9-]+", sid or ""):
+        raise KeyError(sid)
+    s = crafty.server(sid)
+    if not s:
+        raise KeyError(sid)
+    return s
+
+
+def cached_plan(sid, target=None, refresh=False):
+    key = (sid, target or "")
+    with _plans_lock:
+        hit = _plans.get(key)
+    if hit and not refresh and time.time() - hit[0] < PLAN_TTL and not store.active_job(sid):
+        return hit[1]
+    p = planner.plan(get_server(sid), target)
+    with _plans_lock:
+        _plans[key] = (time.time(), p)
+    return p
+
+
+def forget(sid):
+    with _plans_lock:
+        for k in [k for k in _plans if k[0] == sid]:
+            _plans.pop(k, None)
+
+
+def summarize(p):
+    j = p.get("jar") or {}
+    return {"id": p["id"], "name": p["name"], "running": p.get("running"), "error": p.get("error"),
+            "project": j.get("project"), "mc": j.get("mc"), "version": j.get("version"), "build": j.get("build"),
+            "server_update": ({k: p["server_update"][k] for k in ("version", "build")} if p.get("server_update") else None),
+            "counts": p.get("counts", {}), "plugins": len(p.get("plugins") or []),
+            "issues": len((p.get("health") or {}).get("issues") or []), "duplicates": len(p.get("duplicates") or {}),
+            "warnings": len(p.get("warnings") or []), "checked": p.get("checked"), "job": p.get("job")}
+
+
+def check_all(notify=False):
+    prev = store.kv_get("summary", {})
+    out = {}
+    for s in planner.list_servers():
+        try:
+            out[s["server_id"]] = summarize(cached_plan(s["server_id"], None, refresh=True))
+        except Exception as e:
+            out[s["server_id"]] = {"id": s["server_id"], "name": s.get("server_name"), "error": str(e)}
+    store.kv_set("summary", out)
+    store.kv_set("last_check", time.time())
+    if notify and config.DISCORD_WEBHOOK_URL:
+        lines = []
+        for sid, v in out.items():
+            n = (v.get("counts") or {}).get("update", 0)
+            old = ((prev.get(sid) or {}).get("counts") or {}).get("update", 0)
+            su = v.get("server_update")
+            if n > old or (su and su != (prev.get(sid) or {}).get("server_update")):
+                lines.append(f"**{v['name']}**: {n} plugin update(s)" + (f", {v['project']} build {su['build']}" if su else ""))
+        if lines:
+            try:
+                net.post_json(config.DISCORD_WEBHOOK_URL, {"content": "Craftsmith found updates:\n" + "\n".join(lines)})
+            except Exception:
+                pass
+    return out
+
+
+def scheduler():
+    time.sleep(20)
+    while True:
+        try:
+            if crafty.configured():
+                net.clear_cache()
+                check_all(notify=True)
+        except Exception:
+            traceback.print_exc()
+        time.sleep(max(1, config.CHECK_INTERVAL_HOURS) * 3600)
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body, ctype="application/json"):
+        raw = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n) or b"{}") if n else {}
+
+    def _route(self, method):
+        u = urllib.parse.urlparse(self.path)
+        path = u.path.rstrip("/") or "/"
+        a = {k: v[-1] for k, v in urllib.parse.parse_qs(u.query).items()}
+        try:
+            return self._dispatch(method, path, a)
+        except KeyError as e:
+            return self._send(404, {"error": f"not found: {e}"})
+        except (ValueError, crafty.CraftyError) as e:
+            return self._send(400, {"error": str(e)})
+        except Exception as e:
+            traceback.print_exc()
+            return self._send(500, {"error": str(e)})
+
+    def do_GET(self):
+        self._route("GET")
+
+    def do_POST(self):
+        self._route("POST")
+
+    def _dispatch(self, method, path, a):
+        if method == "GET" and path in ("/", "/index.html"):
+            return self._send(200, open(os.path.join(HERE, "ui.html"), "rb").read(), "text/html; charset=utf-8")
+        if path == "/healthz":
+            return self._send(200, {"ok": True})
+        if method == "GET" and path == "/api/status":
+            st = {"version": config.VERSION, "crafty": crafty.configured(), "last_check": store.kv_get("last_check"),
+                  "interval_hours": config.CHECK_INTERVAL_HOURS, "prerelease": config.ALLOW_PRERELEASE}
+            if crafty.configured():
+                try:
+                    crafty.servers()
+                    st["crafty_ok"] = True
+                except Exception as e:
+                    st["crafty_ok"], st["crafty_error"] = False, str(e)
+            return self._send(200, st)
+        if method == "GET" and path == "/api/servers":
+            summary = store.kv_get("summary") or {}
+            live = []
+            for s in planner.list_servers():
+                v = dict(summary.get(s["server_id"]) or {"id": s["server_id"], "name": s.get("server_name")})
+                v["name"] = s.get("server_name")
+                try:
+                    v["running"] = crafty.is_running(s["server_id"])
+                except Exception:
+                    v["running"] = None
+                v["job"] = store.active_job(s["server_id"])
+                live.append(v)
+            return self._send(200, {"servers": live, "last_check": store.kv_get("last_check")})
+        if method == "POST" and path == "/api/check":
+            net.clear_cache()
+            return self._send(200, {"summary": check_all()})
+        if method == "GET" and path == "/api/readiness":
+            target = a.get("target")
+            if not target:
+                raise ValueError("target is required")
+            rows = []
+            for s in planner.list_servers():
+                try:
+                    p = cached_plan(s["server_id"], target)
+                    if (p.get("jar") or {}).get("project") in sources.PROXIES:
+                        continue
+                    rows.append({"id": p["id"], "name": p["name"], "mc": (p.get("jar") or {}).get("mc"),
+                                 "blockers": p.get("blockers", []), "hard_blockers": p.get("hard_blockers", []),
+                                 "warnings": p.get("warnings", []), "updates": (p.get("counts") or {}).get("update", 0)})
+                except Exception as e:
+                    rows.append({"id": s["server_id"], "name": s.get("server_name"), "error": str(e)})
+            return self._send(200, {"target": target, "servers": rows})
+        if method == "GET" and path == "/api/mc-versions":
+            return self._send(200, {"paper": sources.fill_versions("paper")[:30]})
+        if method == "POST" and path == "/api/links":
+            b = self._body()
+            src = b.get("source") or ""
+            if src and src not in sources.SOURCES:
+                raise ValueError("unknown source")
+            store.set_link(b["name"], src, (b.get("ref") or "").strip())
+            with _plans_lock:
+                _plans.clear()
+            return self._send(200, {"ok": True})
+        m = re.fullmatch(r"/api/jobs/(\d+)", path)
+        if method == "GET" and m:
+            j = store.job(int(m.group(1)))
+            if not j:
+                raise KeyError(m.group(1))
+            return self._send(200, j)
+        if method == "GET" and path == "/api/jobs":
+            return self._send(200, {"jobs": store.jobs(limit=50)})
+
+        m = re.fullmatch(r"/api/servers/([a-z0-9-]+)(?:/([a-z-]+))?", path)
+        if not m:
+            raise KeyError(path)
+        sid, sub = m.group(1), m.group(2)
+        if method == "GET" and sub is None:
+            return self._send(200, cached_plan(sid, a.get("target") or None, refresh=a.get("refresh") == "1"))
+        if method == "GET" and sub == "jobs":
+            return self._send(200, {"jobs": store.jobs(sid), "rollbacks": jobs.rollbacks(sid)})
+        if method == "GET" and sub == "backups":
+            conf = crafty.pick_backup(sid)
+            files = sorted((str(f).rsplit("/", 1)[-1] for f in crafty.backup_files(sid, conf["backup_id"])), reverse=True) if conf else []
+            return self._send(200, {"config": conf, "files": files[:30]})
+        if method != "POST":
+            raise KeyError(path)
+        b = self._body()
+        server = get_server(sid)
+        if sub == "apply":
+            forget(sid)
+            jid = jobs.submit(server, "apply", {"target": b.get("target"), "server_build": bool(b.get("server_build")),
+                                                "plugins": list(b.get("plugins") or []), "force": bool(b.get("force")),
+                                                "backup": b.get("backup", True) is not False,
+                                                "start_after": b.get("start_after", "auto")})
+            return self._send(200, {"job": jid})
+        if sub == "rollback":
+            forget(sid)
+            return self._send(200, {"job": jobs.submit(server, "rollback", {"job": int(b["job"]), "force": bool(b.get("force"))})})
+        if sub == "restore":
+            forget(sid)
+            return self._send(200, {"job": jobs.submit(server, "restore_backup", {"backup_id": b["backup_id"], "file": b["file"]})})
+        if sub == "power":
+            act = b.get("action")
+            if act not in ("start", "stop", "restart", "backup"):
+                raise ValueError("bad action")
+            forget(sid)
+            return self._send(200, {"job": jobs.submit(server, act if act != "backup" else "backup", {"action": act})})
+        if sub == "hold":
+            store.set_hold(sid, b["name"], bool(b.get("on")), b.get("note", ""))
+            forget(sid)
+            return self._send(200, {"ok": True})
+        if sub == "disable":
+            jobs.disable_plugin(server, b["file"])
+            forget(sid)
+            return self._send(200, {"ok": True, "note": "takes effect at the next restart"})
+        if sub == "enable":
+            jobs.enable_plugin(server, b["file"])
+            forget(sid)
+            return self._send(200, {"ok": True, "note": "takes effect at the next restart"})
+        raise KeyError(path)
+
+
+def main():
+    store.db()
+    jobs.start_worker()
+    threading.Thread(target=scheduler, daemon=True, name="scheduler").start()
+    print(f"Craftsmith {config.VERSION} on :{config.PORT} (Crafty: {config.CRAFTY_URL or 'not set'})", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", config.PORT), H).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Craftsmith</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1d2330;--mut:#667085;--line:#e3e6eb;--acc:#2f6fdf;--ok:#1a7f4b;--warn:#a15c00;--bad:#c22f2f;--chip:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#14171c;--card:#1c2027;--fg:#e6e9ef;--mut:#98a1b2;--line:#2c323c;--acc:#6b9cff;--ok:#4cc38a;--warn:#e3a33b;--bad:#f06b6b;--chip:#262b34}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg)}
+header{display:flex;align-items:center;gap:12px;padding:12px 20px;border-bottom:1px solid var(--line);background:var(--card);position:sticky;top:0;z-index:5}
+header h1{font-size:17px;margin:0}
+header .sp{flex:1}
+.mut{color:var(--mut)}
+main{display:grid;grid-template-columns:280px 1fr;gap:16px;padding:16px 20px;max-width:1500px;margin:0 auto}
+@media (max-width:900px){main{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:14px}
+.card h2{font-size:15px;margin:0 0 10px}
+.card h3{font-size:13px;margin:12px 0 6px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em}
+button,select,input{font:inherit;color:inherit}
+button{background:var(--chip);border:1px solid var(--line);border-radius:7px;padding:5px 11px;cursor:pointer}
+button:hover{border-color:var(--acc)}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+button.danger{color:var(--bad)}
+button:disabled{opacity:.5;cursor:default}
+select,input[type=text]{background:var(--card);border:1px solid var(--line);border-radius:7px;padding:5px 8px}
+.srv{display:block;width:100%;text-align:left;padding:10px 12px;margin-bottom:8px;background:var(--card);border-radius:9px}
+.srv.sel{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
+.srv b{display:block}
+.pill{display:inline-block;font-size:12px;padding:1px 8px;border-radius:99px;background:var(--chip);white-space:nowrap}
+.pill.ok{color:var(--ok)} .pill.warn{color:var(--warn)} .pill.bad{color:var(--bad)} .pill.acc{color:var(--acc)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:var(--mut)}
+.dot.on{background:var(--ok)} .dot.off{background:var(--bad)}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;color:var(--mut);font-weight:600}
+td.v{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+ul.msgs{margin:6px 0;padding-left:18px}
+ul.msgs li{margin:2px 0}
+.bad{color:var(--bad)} .warn{color:var(--warn)} .ok{color:var(--ok)}
+a{color:var(--acc);text-decoration:none} a:hover{text-decoration:underline}
+pre.log{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;max-height:420px;overflow:auto;font-size:12px;white-space:pre-wrap}
+dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--fg);padding:18px;max-width:760px;width:92vw}
+dialog::backdrop{background:#0007}
+.small{font-size:12px}
+.empty{padding:30px;text-align:center;color:var(--mut)}
+.applybar{position:sticky;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:10px 0 2px;margin-top:10px}
+label{cursor:pointer}
+</style>
+</head>
+<body>
+<header>
+  <h1>⚒ Craftsmith</h1><span id="ver" class="mut small"></span>
+  <span class="sp"></span>
+  <span id="last" class="mut small"></span>
+  <button id="checkBtn" onclick="checkNow()">Check now</button>
+</header>
+<main>
+  <aside>
+    <div id="servers"></div>
+    <div class="card">
+      <h2>Upgrade readiness</h2>
+      <div class="mut small">Can every server move to a Minecraft version?</div>
+      <div class="row" style="margin-top:8px"><select id="readyTarget"></select><button onclick="readiness()">Check</button></div>
+      <div id="ready" class="small" style="margin-top:8px"></div>
+    </div>
+  </aside>
+  <section id="detail"><div class="card empty">Pick a server.</div></section>
+</main>
+
+<dialog id="dlg"><div id="dlgBody"></div><div class="row" style="justify-content:flex-end;margin-top:12px"><button onclick="closeDlg()">Close</button></div></dialog>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const ago = t => { if(!t) return "never"; const s=(Date.now()/1000-t); return s<90?"just now":s<5400?Math.round(s/60)+" min ago":s<172800?Math.round(s/3600)+" h ago":Math.round(s/86400)+" d ago"; };
+async function api(path, body){
+  const r = await fetch(path, body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const j = await r.json().catch(()=>({error:r.statusText}));
+  if(!r.ok) throw new Error(j.error||r.statusText);
+  return j;
+}
+let state = {servers:[], sel:null, plan:null, target:null};
+const STATUS = {
+  update:["update available","acc"], current:["up to date","ok"], no_compatible:["no declared version","bad"],
+  unknown:["source unknown","warn"], held:["held","warn"], error:["lookup failed","bad"], manual:["newer, manual download","warn"]
+};
+const SOURCE_HINT = {
+  modrinth:"Modrinth project slug or ID, e.g. worldedit",
+  hangar:"Hangar project slug, e.g. ViaVersion",
+  spigot:"SpigotMC resource ID (number in the URL), e.g. 34315",
+  geyser:"geyser or floodgate",
+  github:"owner/repo, optionally :regex for the asset, e.g. dmulloy2/ProtocolLib:^ProtocolLib\\.jar$"
+};
+
+async function loadStatus(){
+  const s = await api("/api/status");
+  $("#ver").textContent = "v"+s.version;
+  $("#last").textContent = "Last check: "+ago(s.last_check);
+  if(!s.crafty) $("#detail").innerHTML = `<div class="card bad">Set CRAFTY_URL and CRAFTY_TOKEN to connect to Crafty.</div>`;
+  else if(s.crafty_ok===false) $("#detail").innerHTML = `<div class="card bad">Can't reach Crafty: ${esc(s.crafty_error)}</div>`;
+  return s;
+}
+async function loadServers(){
+  const r = await api("/api/servers");
+  state.servers = r.servers;
+  $("#servers").innerHTML = r.servers.map(s => {
+    const c = s.counts||{};
+    const bits = [];
+    if(s.project) bits.push(`${esc(s.project)} ${esc(s.mc||s.version||"")}${s.build?" #"+s.build:""}`);
+    const tags = [];
+    if(s.server_update) tags.push(`<span class="pill acc">build ${s.server_update.build}</span>`);
+    if(c.update) tags.push(`<span class="pill acc">${c.update} update${c.update>1?"s":""}</span>`);
+    if(s.issues) tags.push(`<span class="pill bad">${s.issues} log error${s.issues>1?"s":""}</span>`);
+    if(s.duplicates) tags.push(`<span class="pill bad">duplicate</span>`);
+    if(s.job) tags.push(`<span class="pill warn">${esc(s.job.kind)} ${esc(s.job.status)}</span>`);
+    if(s.error) tags.push(`<span class="pill bad">error</span>`);
+    return `<button class="srv ${state.sel===s.id?"sel":""}" onclick="select('${s.id}')">
+      <b><span class="dot ${s.running?"on":s.running===false?"off":""}"></span>${esc(s.name)}</b>
+      <span class="mut small">${bits.join(" · ")||"not checked yet"}</span><div class="row" style="margin-top:4px">${tags.join("")}</div></button>`;
+  }).join("") || `<div class="card empty">No Java servers in Crafty.</div>`;
+  $("#last").textContent = "Last check: "+ago(r.last_check);
+}
+async function checkNow(){
+  const b=$("#checkBtn"); b.disabled=true; b.textContent="Checking…";
+  try{ await api("/api/check",{}); await loadServers(); if(state.sel) await select(state.sel,true); }
+  catch(e){ alert(e.message); }
+  b.disabled=false; b.textContent="Check now";
+}
+async function select(id, refresh){
+  state.sel = id;
+  if(state.plan && state.plan.id!==id) state.target=null;
+  document.querySelectorAll(".srv").forEach(e=>e.classList.toggle("sel", e.getAttribute("onclick").includes(id)));
+  $("#detail").innerHTML = `<div class="card empty">Checking ${esc((state.servers.find(s=>s.id===id)||{}).name||"")}…</div>`;
+  try{
+    const q = new URLSearchParams(); if(state.target) q.set("target",state.target); if(refresh) q.set("refresh","1");
+    state.plan = await api(`/api/servers/${id}?${q}`);
+    render();
+    loadJobs();
+  }catch(e){ $("#detail").innerHTML = `<div class="card bad">${esc(e.message)}</div>`; }
+}
+function msgs(list, cls){ return list&&list.length?`<ul class="msgs ${cls}">${list.map(m=>`<li>${esc(m)}</li>`).join("")}</ul>`:""; }
+function render(){
+  const p = state.plan, j = p.jar||{};
+  if(p.error){ $("#detail").innerHTML = `<div class="card bad">${esc(p.error)}</div>`; return; }
+  const proxy = ["velocity","waterfall","bungeecord"].includes(p.kind);
+  const opts = (p.mc_options||[]).map(v=>`<option ${v===p.target?"selected":""}>${esc(v)}</option>`).join("");
+  const su = p.server_update;
+  const canUpd = p.plugins.filter(x=>x.status==="update");
+  const health = (p.health||{}).issues||[];
+  const dups = Object.entries(p.duplicates||{});
+  $("#detail").innerHTML = `
+  <div class="card">
+    <div class="row"><h2 style="margin:0;flex:1"><span class="dot ${p.running?"on":p.running===false?"off":""}"></span>${esc(p.name)}</h2>
+      ${p.job?`<span class="pill warn">${esc(p.job.kind)} ${esc(p.job.status)}</span>`:""}
+      <button onclick="power('start')" ${p.running?"disabled":""}>Start</button>
+      <button onclick="power('stop')" ${p.running===false?"disabled":""}>Stop</button>
+      <button onclick="power('restart')">Restart</button>
+      <button onclick="power('backup')">Back up now</button>
+      <button onclick="select('${p.id}',true)">Refresh</button></div>
+    <div class="mut small">Port ${esc(p.port)} · ${esc(p.dir)}</div>
+  </div>
+
+  <div class="card">
+    <h2>Server software</h2>
+    <div class="row">
+      <span>${esc(j.project||"unknown")} <b>${esc(proxy?j.version:j.mc)}</b> ${j.build?"build "+j.build:"(build not recognized)"}</span>
+      <span class="sp" style="flex:1"></span>
+      ${proxy?"":`<label class="mut">Target Minecraft <select onchange="state.target=this.value;select('${p.id}')">${opts}</select></label>`}
+    </div>
+    ${su?`<div style="margin-top:8px"><label><input type="checkbox" id="srvUpd" checked> Update to <b>${esc(su.project)} ${esc(su.version)} build ${su.build}</b></label>
+      <span class="mut small">${esc(su.channel||"")} · ${esc((su.time||"").slice(0,10))}</span>
+      ${su.changes&&su.changes.length?`<ul class="msgs mut small">${su.changes.map(c=>`<li>${esc(c)}</li>`).join("")}</ul>`:""}</div>`
+      :`<div class="ok small" style="margin-top:6px">${j.build?"Newest build for "+esc(p.target)+".":""}</div>`}
+    ${p.mc_change?`<div class="warn" style="margin-top:6px"><b>Minecraft ${esc(j.mc)} → ${esc(p.target)}.</b> The world gets upgraded on first start and can't go back without restoring the backup.</div>`:""}
+    ${msgs(p.hard_blockers,"bad")}${msgs(p.blockers,"bad")}${msgs(p.warnings,"warn")}
+  </div>
+
+  <div class="card">
+    <h2>Plugins <span class="mut small">for Minecraft ${esc(proxy?"(proxy)":p.target)}</span></h2>
+    <table><thead><tr><th></th><th>Plugin</th><th>Installed</th><th>Source</th><th>Status</th><th>Available</th><th></th></tr></thead><tbody>
+    ${p.plugins.map(x=>{
+      let st = STATUS[x.status]||[x.status,""]; const c = x.candidate||{};
+      if(x.status==="no_compatible" && !p.mc_change) st = ["not tagged for "+p.target,"warn"];
+      const held = x.status==="held";
+      return `<tr>
+        <td>${x.status==="update"?`<input type="checkbox" class="pchk" value="${esc(x.file)}" checked>`:""}</td>
+        <td><b>${esc(x.name)}</b><div class="mut small">${esc(x.file)}</div>
+          ${x.depend&&x.depend.length?`<div class="mut small">needs ${esc(x.depend.join(", "))}</div>`:""}</td>
+        <td class="v">${esc(x.version)}</td>
+        <td class="small" title="${esc(x.ref||"")}${x.how?" (found by "+esc(x.how)+")":""}">${x.source?esc(x.source):`<span class="mut">—</span>`}
+          <a href="#" class="mut" onclick="setSource('${esc(x.name)}','${esc(x.source||"")}','${esc(x.ref||"")}');return false">✎</a></td>
+        <td><span class="pill ${st[1]}">${esc(st[0])}</span>${x.error?`<div class="bad small">${esc(x.error.slice(0,140))}</div>`:""}</td>
+        <td class="v">${c.version?(c.page?`<a href="${esc(c.page)}" target="_blank" rel="noopener">${esc(c.version)}</a>`:esc(c.version)):""}
+          ${c.channel&&c.channel!=="release"?`<span class="pill warn">${esc(c.channel)}</span>`:""}
+          ${c.compat==="unknown"&&c.version?`<div class="mut small">MC support not declared${c.note?": "+esc(c.note):""}</div>`:""}</td>
+        <td class="small" style="white-space:nowrap"><a href="#" onclick="hold('${esc(x.name)}',${!held});return false">${held?"unhold":"hold"}</a> ·
+          <a href="#" class="bad" onclick="disable('${esc(x.file)}');return false">disable</a></td></tr>`;}).join("")}
+    </tbody></table>
+    <div class="applybar row">
+      <label><input type="checkbox" id="optBackup" checked> Crafty backup first</label>
+      ${p.blockers&&p.blockers.length&&p.mc_change?`<label class="bad"><input type="checkbox" id="optForce"> Go ahead despite the blockers</label>`:""}
+      <span style="flex:1"></span>
+      <button class="pri" onclick="apply()" ${(!su&&!canUpd.length)||(p.hard_blockers||[]).length?"disabled":""}>Apply selected</button>
+    </div>
+    <div class="mut small">Apply = download + verify → Crafty backup → stop → swap (old files kept for rollback) → start → read the log.</div>
+  </div>
+
+  ${health.length||dups.length?`<div class="card"><h2>Last start <span class="mut small">logs/latest.log${(p.health||{}).started?" · started OK":""}</span></h2>
+    ${dups.map(([n,f])=>`<div class="bad">Duplicate plugin <b>${esc(n)}</b>: ${f.map(esc).join(", ")}</div>`).join("")}
+    <table>${health.map(i=>`<tr><td><span class="pill bad">${esc(i.kind.replace("_"," "))}</span></td><td><b>${esc(i.subject)}</b><div class="mut small">${esc(i.cause||i.line)}</div></td></tr>`).join("")}</table></div>`:""}
+
+  ${p.disabled&&p.disabled.length?`<div class="card"><h2>Disabled plugins</h2>${p.disabled.map(f=>`<div class="row"><span class="v" style="flex:1">${esc(f)}</span><button onclick="enable('${esc(f)}')">Enable</button></div>`).join("")}
+    <div class="mut small">Kept in Craftsmith's data folder. Changes take effect at the next restart.</div></div>`:""}
+
+  <div class="card" id="jobs"><h2>History</h2><div class="mut">Loading…</div></div>`;
+}
+async function loadJobs(){
+  const p = state.plan; if(!p) return;
+  const r = await api(`/api/servers/${p.id}/jobs`);
+  const rb = {}; (r.rollbacks||[]).forEach(m=>rb[m.job]=m);
+  const el = $("#jobs"); if(!el) return;
+  el.innerHTML = `<h2>History</h2>` + (r.jobs.length?`<table>${r.jobs.map(jb=>{
+    const m = rb[jb.id];
+    const cls = jb.status==="done"?"ok":jb.status==="done_with_errors"?"warn":["running","queued"].includes(jb.status)?"acc":"bad";
+    return `<tr><td class="small mut">${new Date(jb.created*1000).toLocaleString()}</td><td>${esc(jb.kind)}</td>
+      <td><span class="pill ${cls}">${esc(jb.status.replaceAll("_"," "))}</span></td>
+      <td class="small">${m?[m.server_jar?esc(m.server_jar.from)+" → "+esc(m.server_jar.to):"",...m.plugins.map(x=>esc(x.name)+" "+esc(x.from)+" → "+esc(x.to))].filter(Boolean).join("<br>"):(jb.result&&jb.result.error?`<span class="bad">${esc(jb.result.error)}</span>`:"")}</td>
+      <td style="white-space:nowrap"><button onclick="showJob(${jb.id})">Log</button>
+        ${m&&!m.undone?`<button onclick="rollback(${jb.id},${m.mc_from!==m.mc_to})">Roll back</button>`:""}
+        ${m&&m.backup?`<button class="danger" onclick="restore('${esc(m.backup.backup_id)}','${esc(m.backup.file)}')">Restore backup</button>`:""}</td></tr>`;}).join("")}</table>`
+    : `<div class="mut">No jobs yet.</div>`);
+}
+async function run(promise){ try{ const r = await promise; if(r.job) showJob(r.job); else if(r.note) alert(r.note); return r; }catch(e){ alert(e.message); } }
+async function power(action){
+  if(action!=="backup" && !confirm(`${action[0].toUpperCase()+action.slice(1)} ${state.plan.name}?`)) return;
+  await run(api(`/api/servers/${state.plan.id}/power`,{action}));
+}
+async function apply(){
+  const p = state.plan;
+  const plugins = [...document.querySelectorAll(".pchk:checked")].map(e=>e.value);
+  const srv = !!($("#srvUpd")&&$("#srvUpd").checked);
+  if(!plugins.length && !srv) return alert("Nothing selected.");
+  const lines = [];
+  if(srv) lines.push(`Server jar → ${p.server_update.project} ${p.server_update.version} build ${p.server_update.build}`);
+  plugins.forEach(f=>{ const x=p.plugins.find(y=>y.file===f); lines.push(`${x.name} ${x.version} → ${x.candidate.version}`); });
+  if(p.mc_change) lines.unshift(`!! Minecraft ${p.jar.mc} → ${p.target}: the world is upgraded and can't be downgraded.`);
+  if(!confirm(`Apply to ${p.name}?\n\n${lines.join("\n")}\n\nThe server ${p.running?"will be stopped and started again":"is stopped and will stay stopped"}.`)) return;
+  await run(api(`/api/servers/${p.id}/apply`,{target:p.target, server_build:srv, plugins,
+    backup:$("#optBackup").checked, force:!!($("#optForce")&&$("#optForce").checked)}));
+}
+async function rollback(job, mcChanged){
+  let force=false;
+  if(mcChanged){
+    if(!confirm("That job changed the Minecraft version. The world has probably been upgraded, so putting the old jar back may not load it.\n\nUsually you want 'Restore backup' instead. Roll back the files anyway?")) return;
+    force=true;
+  } else if(!confirm("Put back the files this job replaced and restart?")) return;
+  await run(api(`/api/servers/${state.plan.id}/rollback`,{job, force}));
+}
+async function restore(backup_id, file){
+  if(!confirm(`Restore Crafty backup ${file} over ${state.plan.name}?\n\nEverything since that backup (world changes included) is lost.`)) return;
+  await run(api(`/api/servers/${state.plan.id}/restore`,{backup_id, file}));
+}
+async function hold(name, on){ await api(`/api/servers/${state.plan.id}/hold`,{name,on}); select(state.plan.id); }
+async function disable(file){
+  if(!confirm(`Disable ${file}? It moves out of plugins/ and is gone after the next restart. You can enable it again here.`)) return;
+  await run(api(`/api/servers/${state.plan.id}/disable`,{file})); select(state.plan.id);
+}
+async function enable(file){ await run(api(`/api/servers/${state.plan.id}/enable`,{file})); select(state.plan.id); }
+function setSource(name, source, ref){
+  $("#dlgBody").innerHTML = `<h2 style="margin-top:0">Source for ${esc(name)}</h2>
+    <div class="row"><select id="srcSel" onchange="$('#srcHint').textContent=({${Object.entries(SOURCE_HINT).map(([k,v])=>`'${k}':${JSON.stringify(v)}`).join(",")}})[this.value]||'Craftsmith will work it out (Modrinth file hash, PluginPortal, built-ins).'">
+      <option value="">automatic</option>${Object.keys(SOURCE_HINT).map(k=>`<option ${k===source?"selected":""}>${k}</option>`).join("")}</select>
+      <input type="text" id="srcRef" value="${esc(ref)}" style="flex:1" placeholder="id / slug"></div>
+    <div id="srcHint" class="mut small" style="margin-top:6px">${esc(SOURCE_HINT[source]||"")}</div>
+    <div class="row" style="margin-top:10px"><button class="pri" onclick="saveSource('${esc(name)}')">Save</button><span class="mut small">Applies to this plugin on every server.</span></div>`;
+  $("#dlg").showModal();
+}
+async function saveSource(name){
+  try{ await api("/api/links",{name, source:$("#srcSel").value, ref:$("#srcRef").value}); closeDlg(); select(state.plan.id,true); }
+  catch(e){ alert(e.message); }
+}
+let jobTimer=null;
+async function showJob(id){
+  clearTimeout(jobTimer);
+  const j = await api(`/api/jobs/${id}`);
+  const r = j.result||{};
+  const iss = (r.issues||[]);
+  $("#dlgBody").innerHTML = `<h2 style="margin-top:0">${esc(j.kind)} · ${esc(j.server_name)} <span class="pill">${esc(j.status.replaceAll("_"," "))}</span></h2>
+    <pre class="log">${esc(j.log||"…")}</pre>
+    ${r.error?`<div class="bad">${esc(r.error)}</div>`:""}
+    ${iss.length?`<h3>Errors in the log after start</h3><ul class="msgs">${iss.map(i=>{const isNew=(r.new_issues||[]).some(x=>x.line===i.line);return `<li class="${isNew?"bad":"mut"}"><b>${esc(i.subject||i.kind)}</b> ${esc(i.cause||"")} ${isNew?"<span class='pill bad'>new</span>":"<span class='small'>(was there before)</span>"}</li>`}).join("")}</ul>`:""}`;
+  if(!$("#dlg").open) $("#dlg").showModal();
+  const pre = $("#dlgBody pre"); pre.scrollTop = pre.scrollHeight;
+  if(["queued","running"].includes(j.status)) jobTimer = setTimeout(()=>{ if($("#dlg").open) showJob(id); }, 2500);
+  else { loadServers(); if(state.plan && state.plan.id===j.server_id) loadJobs(); }
+}
+function closeDlg(){ clearTimeout(jobTimer); $("#dlg").close(); if(state.plan) select(state.plan.id); }
+async function readiness(){
+  const t = $("#readyTarget").value; $("#ready").textContent = "Checking every server…";
+  try{
+    const r = await api(`/api/readiness?target=${encodeURIComponent(t)}`);
+    $("#ready").innerHTML = r.servers.map(s=>{
+      const b=(s.hard_blockers||[]).concat(s.blockers||[]);
+      return `<div style="margin:6px 0"><b>${esc(s.name)}</b> <span class="mut">${esc(s.mc||"")}</span> ${s.error?`<span class="bad">${esc(s.error)}</span>`:
+        b.length?`<span class="pill bad">${b.length} blocker${b.length>1?"s":""}</span>${msgs(b,"bad")}`:`<span class="pill ok">ready</span>`}
+        ${s.warnings&&s.warnings.length?`<span class="pill warn">${s.warnings.length} to check</span>`:""}</div>`;}).join("");
+  }catch(e){ $("#ready").innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
+}
+(async()=>{
+  const s = await loadStatus();
+  if(!s.crafty || s.crafty_ok===false) return;
+  await loadServers();
+  api("/api/mc-versions").then(r=>{ $("#readyTarget").innerHTML = r.paper.slice(0,12).map(v=>`<option>${esc(v)}</option>`).join(""); }).catch(()=>{});
+  if(state.servers.length) select(state.servers[0].id);
+  setInterval(loadServers, 30000);
+})();
+</script>
+</body>
+</html>

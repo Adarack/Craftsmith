@@ -1,0 +1,104 @@
+# Craftsmith
+
+A web app that manages Minecraft server and plugin versions for servers run by
+[Crafty Controller 4](https://craftycontrol.com/). It checks what's installed, finds what's newer, and
+tells you whether a Minecraft version jump will break any plugins. It also applies updates safely
+through Crafty: backup, stop, swap, start, then a check of the log.
+
+It exists because "click Update" can jump a server to a new Minecraft version that half its plugins
+don't support yet. The world gets upgraded on the first start and can't be downgraded.
+
+## What it does
+
+- **Knows what's installed.** It identifies the server jar (Paper, Folia, Velocity or Waterfall) down
+  to the exact build from its sha256, and reads every plugin's name, version and dependencies.
+- **Finds where each plugin comes from.** It tries these in order:
+  1. A source you set yourself.
+  2. Modrinth's file-hash lookup.
+  3. Built-ins (Geyser, Floodgate, ProtocolLib).
+  4. PluginPortal's records.
+
+  Hangar, SpigotMC (through Spiget), GeyserMC and GitHub releases are also supported.
+- **Checks compatibility per Minecraft version.** Pick a target version and every plugin shows one of:
+  - **update available:** a newer version exists.
+  - **up to date**
+  - **no declared version:** a blocker for that version.
+  - **source unknown**
+
+  *Upgrade readiness* runs the same check across every server.
+- **Applies updates safely.** It downloads the files and checks their hashes, runs a Crafty backup and
+  stops the server. Then it swaps the files, keeping the old ones for rollback, starts the server and
+  reads `logs/latest.log`. Errors that appear in this start but not the last one are flagged as new.
+- **Undoes changes.** You can roll back a job's files or restore the Crafty backup taken before it. If a
+  job changed the Minecraft version, Craftsmith warns that rolling back files can't undo the world
+  upgrade.
+- **Finds broken things.** It reads the last start's log for plugins that failed to load or enable and
+  their root cause, and finds duplicate plugin jars.
+- **Holds, disables and controls servers.** You can hold a plugin at its current version, disable a
+  plugin by moving it out of `plugins/` so it can be re-enabled later, and start, stop, restart or back
+  up the server through Crafty.
+- **Checks on a schedule.** Optionally, it posts a Discord message when updates appear.
+
+It never changes anything on its own. Every change is a job you click.
+
+## Setup
+
+1. **Make a Crafty account for Craftsmith.** Don't use a superuser. Crafty's *superMFA* setting blocks
+   superuser credentials that didn't log in with MFA.
+   - Create a role with every server you want managed. Give it at least the **Commands**, **Backup**,
+     **Logs** and **Config** permissions.
+   - Create a user `craftsmith` that has the role but is not a superuser.
+   - Log in as that user, open *Account → API Keys*, and create a key. Turn on the permissions above.
+2. **Check Crafty's backup settings.** Each server needs a backup configured in Crafty, with *shutdown
+   during backup* turned **off**. With it on, Crafty 4.11's backup thread crashes.
+3. **Deploy it.** Use `compose.example.yml` and fill in `.env`:
+
+   ```env
+   CRAFTY_URL=https://<crafty-host>:8443
+   CRAFTY_TOKEN=<api key>
+   CRAFTY_SERVERS=/path/to/crafty/servers   # host folder Crafty mounts at /crafty/servers
+   DATA_PATH=/path/to/craftsmith/data
+   PUID=1000                                 # owner of the server files
+   PGID=100
+   ```
+
+   The servers folder must be mounted at the same path Crafty uses inside its own container
+   (`/crafty/servers`). If it can't be, set `SERVERS_PATH_MAP=/crafty/servers=/your/path`.
+
+There's no login in the app. Put it behind your reverse proxy's authentication.
+
+## Settings
+
+| Variable | Default | |
+|---|---|---|
+| `CRAFTY_URL`, `CRAFTY_TOKEN` | | Crafty API (required) |
+| `CRAFTY_VERIFY_TLS` | `false` | Crafty uses a self-signed certificate by default |
+| `CRAFTY_BACKUP_NAME` | | Which Crafty backup to run (default: Crafty's default backup) |
+| `CHECK_INTERVAL_HOURS` | `12` | Background check |
+| `ALLOW_PRERELEASE` | `false` | Offer beta/alpha plugins and Minecraft pre-releases. A plugin that is already a beta keeps getting betas either way |
+| `KEEP_ROLLBACKS` | `5` | Rollback sets kept per server |
+| `BACKUP_TIMEOUT`, `STOP_TIMEOUT`, `START_TIMEOUT` | `3600`, `300`, `600` | Seconds |
+| `DISCORD_WEBHOOK_URL` | | Post new updates here |
+| `GITHUB_TOKEN` | | Raises the GitHub API rate limit for GitHub-sourced plugins |
+| `PORT`, `DATA_DIR` | `8585`, `/data` | |
+
+## Notes
+
+- Modrinth's game-version tags are what plugin authors declare. A plugin that isn't tagged for a version
+  may still work. That's why blockers can be overridden with *Go ahead despite the blockers*, and why
+  you should check the log afterwards.
+- SpigotMC, GitHub and GeyserMC don't declare Minecraft versions, so those plugins show as "MC support
+  not declared".
+- Crafty's own *Update* button downloads whatever its update URL points at, often the newest Paper, and
+  can jump Minecraft versions. Craftsmith warns when a server is set up that way.
+
+## Development
+
+The app is plain Python 3 standard library: no packages, no build step. It runs with:
+
+```sh
+CRAFTY_URL=... CRAFTY_TOKEN=... DATA_DIR=./data python3 app/server.py
+```
+
+Releases: bump `VERSION`, then push to `main`. CI builds `ghcr.io/adarack/craftsmith:latest` and
+`:<version>` and creates a GitHub release.
