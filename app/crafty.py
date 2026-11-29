@@ -21,9 +21,12 @@ def _call(method, path, body=None):
                         timeout=30, context=_ctx())
     except net.HttpError as e:
         raise CraftyError(str(e)) from None
-    if isinstance(r, dict) and r.get("status") not in (None, "ok"):
-        raise CraftyError(f"{method} {path}: {r.get('error')} {r.get('error_data', '')}")
-    return r.get("data") if isinstance(r, dict) else r
+    # most endpoints wrap results in {"status", "data"}; the backup ones return bare JSON
+    if isinstance(r, dict) and "status" in r:
+        if r["status"] != "ok":
+            raise CraftyError(f"{method} {path}: {r.get('error')} {r.get('error_data', '')}")
+        return r.get("data")
+    return r
 
 
 def configured():
@@ -52,11 +55,13 @@ def action(sid, name, action_id=None):
 
 
 def backups(sid):
-    return _call("GET", f"/servers/{sid}/backups") or []
+    r = _call("GET", f"/servers/{sid}/backups") or []
+    return list(r.values()) if isinstance(r, dict) else r  # {backup_id: config}
 
 
 def backup_files(sid, bid):
-    return _call("GET", f"/servers/{sid}/backups/backup/{bid}/files") or []
+    r = _call("GET", f"/servers/{sid}/backups/backup/{bid}/files") or []
+    return r.get("backups", []) if isinstance(r, dict) else r  # {"total", "backups": [paths]}
 
 
 def restore_backup(sid, bid, filename):
