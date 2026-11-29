@@ -1,5 +1,5 @@
 """Crafty Controller 4 API client (v2 API)."""
-import json, time
+import json, os, time, zipfile
 
 import config, net
 
@@ -21,8 +21,9 @@ def _call(method, path, body=None):
                         timeout=30, context=_ctx())
     except net.HttpError as e:
         raise CraftyError(str(e)) from None
-    # most endpoints wrap results in {"status", "data"}; the backup ones return bare JSON
-    if isinstance(r, dict) and "status" in r:
+    # most endpoints wrap results in {"status": "ok"|"error", "data"}; the backup ones return
+    # bare JSON, and a backup config has its own "status" field (a JSON string)
+    if isinstance(r, dict) and r.get("status") in ("ok", "error"):
         if r["status"] != "ok":
             raise CraftyError(f"{method} {path}: {r.get('error')} {r.get('error_data', '')}")
         return r.get("data")
@@ -82,40 +83,70 @@ def pick_backup(sid):
     return confs[0]
 
 
-def _backup_state(sid):
-    s = server(sid) or {}
-    return bool((s.get("status") or {}).get("backing_up")), (s.get("status") or {}).get("last_backup")
+def backup_status(sid, bid):
+    """Crafty's own status for a backup config: "Standby" or "Failed" (it never says "running")."""
+    try:
+        r = _call("GET", f"/servers/{sid}/backups/backup/{bid}") or {}
+        return json.loads(r.get("status") or "{}")
+    except (CraftyError, ValueError):
+        return {}
+
+
+def _zip_complete(path):
+    """A zip is finished once its central directory is written."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            return len(z.namelist()) > 0
+    except (OSError, zipfile.BadZipFile):
+        return False
 
 
 def run_backup(sid, log=print):
-    """Run Crafty's backup and wait for it. Returns (backup_id, new zip file name or None)."""
+    """Run Crafty's backup and wait until the new zip is complete. Returns (backup_id, file name).
+
+    Crafty 4.11 doesn't flag zip backups as running (status.backing_up stays false) and writes the
+    zip under its final name, so completion is judged from the file itself. That needs Crafty's
+    backups folder mounted here (read-only is enough) at the path Crafty reports."""
     conf = pick_backup(sid)
     if not conf:
         raise CraftyError("this server has no backup configured in Crafty")
     bid = conf["backup_id"]
+    if conf.get("backup_type", "zip_vault") != "zip_vault":
+        raise CraftyError(f"backup '{conf.get('backup_name')}' is a {conf.get('backup_type')} backup; "
+                          "Craftsmith can only wait for zip backups")
     if conf.get("shutdown"):
         # Crafty 4.11 crashes the backup thread on this path (self.was_running is never set)
         raise CraftyError(f"backup '{conf.get('backup_name')}' has 'shutdown during backup' on; "
                           "Crafty's backup thread crashes with it. Turn it off in Crafty")
+    loc = config.map_path(os.path.join(conf.get("backup_location") or "", bid))
+    if not os.path.isdir(loc):
+        raise CraftyError(f"Crafty's backup folder {loc} isn't mounted in this container, so Craftsmith "
+                          "can't tell when the backup has finished. Mount Crafty's backups folder there (read-only)")
     before = {str(f) for f in backup_files(sid, bid)}
     log(f"Running Crafty backup '{conf.get('backup_name')}'")
     action(sid, "backup_server", bid)
     t0 = time.time()
-    started = False
+    last_size, stable = -1, 0
     while time.time() - t0 < config.BACKUP_TIMEOUT:
-        time.sleep(3)
-        busy, _ = _backup_state(sid)
-        if busy:
-            started = True
+        time.sleep(5)
+        st = backup_status(sid, bid)
+        if st.get("status") == "Failed":
+            raise CraftyError(f"Crafty's backup failed: {st.get('message', '')}")
+        added = sorted(str(f) for f in backup_files(sid, bid) if str(f) not in before)
+        if not added:
+            if time.time() - t0 > 120:
+                raise CraftyError("Crafty didn't start writing a backup within 2 minutes (see Crafty's log)")
             continue
-        new = [str(f) for f in backup_files(sid, bid)]
-        added = [f for f in new if f not in before]
-        if added:
-            name = sorted(added)[-1].rsplit("/", 1)[-1]
-            log(f"Backup done: {name}")
-            return bid, name
-        if started or time.time() - t0 > 90:
-            raise CraftyError("Crafty's backup finished without a new backup file (see Crafty's log)")
+        path = config.map_path(added[-1])
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            continue
+        stable = stable + 1 if size == last_size else 0
+        last_size = size
+        if stable >= 1 and _zip_complete(path):
+            log(f"Backup done: {os.path.basename(path)} ({size / 1048576:.0f} MB)")
+            return bid, os.path.basename(path)
     raise CraftyError(f"backup did not finish within {config.BACKUP_TIMEOUT}s")
 
 

@@ -22,3 +22,6 @@ services:
       # Mount Crafty's servers folder at the SAME path Crafty uses inside its container,
       # so the server paths Crafty reports work here unchanged.
       - ${CRAFTY_SERVERS:?set CRAFTY_SERVERS in .env}:/crafty/servers
+      # Crafty's backups folder, read-only: Craftsmith checks the new zip is complete before
+      # stopping a server (Crafty 4.11 doesn't report a zip backup as running)
+      - ${CRAFTY_BACKUPS:?set CRAFTY_BACKUPS in .env}:/crafty/backups:ro

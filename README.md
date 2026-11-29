@@ -58,13 +58,16 @@ It never changes anything on its own. Every change is a job you click.
    CRAFTY_URL=https://<crafty-host>:8443
    CRAFTY_TOKEN=<api key>
    CRAFTY_SERVERS=/path/to/crafty/servers   # host folder Crafty mounts at /crafty/servers
+   CRAFTY_BACKUPS=/path/to/crafty/backups   # host folder Crafty mounts at /crafty/backups (read-only here)
    DATA_PATH=/path/to/craftsmith/data
    PUID=1000                                 # owner of the server files
    PGID=100
    ```
 
-   The servers folder must be mounted at the same path Crafty uses inside its own container
-   (`/crafty/servers`). If it can't be, set `SERVERS_PATH_MAP=/crafty/servers=/your/path`.
+   Mount the servers and backups folders at the same paths Crafty uses inside its own container
+   (`/crafty/servers`, `/crafty/backups`). Crafty 4.11 doesn't report a zip backup as running,
+   so Craftsmith reads the new zip to know the backup has finished before it stops a server.
+   If the paths can't match, set `SERVERS_PATH_MAP=/crafty/servers=/your/path`.
 
 There's no login in the app. Put it behind your reverse proxy's authentication.
 
