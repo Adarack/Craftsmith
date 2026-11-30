@@ -205,8 +205,13 @@ def log_health(server_dir, since=None, lines=None):
     else:
         res["exists"] = True
     for line in lines:
-        if DONE.search(line):
+        m = DONE.search(line)
+        if m:
             res["started"] = True
+            try:
+                res["done_seconds"] = float((m.group(1) or m.group(2)).replace(",", ""))
+            except ValueError:
+                pass
         if "Stopping server" in line or "Shutting down" in line:
             res["stopped"] = True
         for rx, kind in LOG_PATTERNS:

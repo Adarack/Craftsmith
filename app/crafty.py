@@ -101,7 +101,7 @@ def _zip_complete(path):
         return False
 
 
-def run_backup(sid, log=print):
+def run_backup(sid, log=print, progress=None):
     """Run Crafty's backup and wait until the new zip is complete. Returns (backup_id, file name).
 
     Crafty 4.11 doesn't flag zip backups as running (status.backing_up stays false) and writes the
@@ -123,6 +123,14 @@ def run_backup(sid, log=print):
         raise CraftyError(f"Crafty's backup folder {loc} isn't mounted in this container, so Craftsmith "
                           "can't tell when the backup has finished. Mount Crafty's backups folder there (read-only)")
     before = {str(f) for f in backup_files(sid, bid)}
+    # estimate the final size from the newest earlier backup of this config
+    expected = 0
+    for f in sorted(before, reverse=True):
+        try:
+            expected = os.path.getsize(config.map_path(f))
+            break
+        except OSError:
+            continue
     log(f"Running Crafty backup '{conf.get('backup_name')}'")
     action(sid, "backup_server", bid)
     t0 = time.time()
@@ -144,15 +152,19 @@ def run_backup(sid, log=print):
             continue
         stable = stable + 1 if size == last_size else 0
         last_size = size
+        if progress and expected:
+            progress(min(0.98, size / expected))
         if stable >= 1 and _zip_complete(path):
             log(f"Backup done: {os.path.basename(path)} ({size / 1048576:.0f} MB)")
             return bid, os.path.basename(path)
     raise CraftyError(f"backup did not finish within {config.BACKUP_TIMEOUT}s")
 
 
-def wait_running(sid, want, timeout, log=print):
+def wait_running(sid, want, timeout, log=print, tick=None):
     t0 = time.time()
     while time.time() - t0 < timeout:
+        if tick:
+            tick(time.time() - t0)
         try:
             if is_running(sid) == want:
                 return True
@@ -162,12 +174,14 @@ def wait_running(sid, want, timeout, log=print):
     return False
 
 
-def stop(sid, log=print):
+def stop(sid, log=print, progress=None):
+    """progress(fraction) is called while waiting (estimated: a stop usually takes ~20s)."""
     if not is_running(sid):
         return False
     log("Stopping the server")
     action(sid, "stop_server")
-    if not wait_running(sid, False, config.STOP_TIMEOUT, log):
+    tick = (lambda t: progress(min(0.95, t / 20))) if progress else None
+    if not wait_running(sid, False, config.STOP_TIMEOUT, log, tick):
         raise CraftyError(f"server did not stop within {config.STOP_TIMEOUT}s")
     time.sleep(3)  # let the JVM let go of the files
     return True

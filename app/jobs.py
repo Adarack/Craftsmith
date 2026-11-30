@@ -29,15 +29,53 @@ def worker():
                   "start": _power, "stop": _power, "restart": _power, "backup": _backup}[kind]
             result = fn(jid, server, req, log) or {}
             status = result.pop("_status", "done")
+            store.job_progress(jid, 100, "Finished")
             store.job_set(jid, status=status, finished=time.time(), result=result)
         except Exception as e:
             log(f"FAILED: {e}")
+            store.job_progress(jid, 100, "Failed")
             store.job_set(jid, status="failed", finished=time.time(), result={"error": str(e)})
         _q.task_done()
 
 
 def start_worker():
     threading.Thread(target=worker, daemon=True, name="jobs").start()
+
+
+# ---------------------------------------------------------------- progress
+
+class Progress:
+    """Estimated percent complete across weighted phases, e.g. [("backup", "Backing up", 35), ...]."""
+
+    def __init__(self, jid, phases):
+        self.jid, self.phases = jid, [p for p in phases if p[2] > 0]
+        self.total = sum(p[2] for p in self.phases) or 1
+        self._last = (-1.0, None, 0.0)
+
+    def set(self, key, frac=0.0):
+        done, label = 0, key
+        for k, lbl, w in self.phases:
+            if k == key:
+                label = lbl
+                done += w * max(0.0, min(1.0, frac))
+                break
+            done += w
+        else:
+            return
+        pct = 100.0 * done / self.total
+        last_pct, last_label, last_t = self._last
+        if label != last_label or pct - last_pct >= 0.5 or time.time() - last_t > 5:
+            store.job_progress(self.jid, pct, label)
+            self._last = (pct, label, time.time())
+
+    def finish(self, label="Finished"):
+        store.job_progress(self.jid, 100, label)
+
+
+def _expected_start(sdir):
+    """Seconds the previous start took (its 'Done (Xs)!'), plus JVM/plugin-loading slack."""
+    secs = inventory.log_health(sdir).get("done_seconds")
+    return (secs + 15) if secs else 90
 
 
 # ---------------------------------------------------------------- helpers
@@ -54,13 +92,15 @@ def _chown_like(path, ref):
         pass
 
 
-def _watch_start(sdir, started_at, log, timeout=None):
+def _watch_start(sdir, started_at, log, timeout=None, tick=None):
     """Wait for logs/latest.log of this start to say Done or show a crash."""
     timeout = timeout or config.START_TIMEOUT
     path = os.path.join(sdir, "logs", "latest.log")
     t0 = time.time()
     while time.time() - t0 < timeout:
         time.sleep(5)
+        if tick:
+            tick(time.time() - t0)
         try:
             if os.stat(path).st_mtime < started_at:
                 continue
@@ -84,11 +124,13 @@ def _known_issues(sdir):
     return {(i["kind"], (i.get("subject") or "").lower()) for i in inventory.log_health(sdir)["issues"]}
 
 
-def _start_and_check(sid, sdir, log, changed_names=(), known=None):
+def _start_and_check(sid, sdir, log, changed_names=(), known=None, prog=None, expected=None):
     known = _known_issues(sdir) if known is None else known
+    expected = expected or _expected_start(sdir)
     t = time.time()
     crafty.start(sid, log)
-    h = _watch_start(sdir, t - 2, log)
+    tick = (lambda e: prog.set("start", min(0.97, e / expected))) if prog else None
+    h = _watch_start(sdir, t - 2, log, tick=tick)
     issues = h["issues"]
     for i in issues:
         log(f"  log: {i['kind']} {i['subject']}" + (f" — {i['cause']}" if i.get("cause") else ""))
@@ -159,16 +201,26 @@ def _apply(jid, server, req, log):
     if not items and not srv:
         return {"message": "nothing to do", "_status": "done"}
 
+    running_now = crafty.is_running(sid)
+    start_after = req.get("start_after", "auto")
+    will_start = start_after is True or (start_after == "auto" and running_now)
+    prog = Progress(jid, [("download", "Downloading", 10), ("backup", "Backing up", 35 if req.get("backup", True) else 0),
+                          ("stop", "Stopping", 10 if running_now else 0), ("swap", "Swapping files", 5),
+                          ("start", "Starting", 40 if will_start else 0)])
+    n_dl = len(items) + (1 if srv else 0)
+
     # 1. download everything first, verify
     stage = os.path.join(config.DATA_DIR, "staging", str(jid))
     os.makedirs(stage, exist_ok=True)
     try:
+        prog.set("download", 0)
         if srv:
             log(f"Downloading {srv['filename']}")
             net.download(srv["url"], os.path.join(stage, "server.jar"), srv["hashes"])
             if not zipfile.is_zipfile(os.path.join(stage, "server.jar")):
                 raise RuntimeError("downloaded server jar isn't a jar")
-        for x, c, _ in items:
+        for i, (x, c, _) in enumerate(items):
+            prog.set("download", (i + (1 if srv else 0)) / n_dl)
             dest = os.path.join(stage, "p_" + x["file"])
             log(f"Downloading {x['name']} {c['version']}" + ("" if c.get("hashes") else " (source gives no checksum)"))
             net.download(c["url"], dest, c.get("hashes"))
@@ -181,16 +233,20 @@ def _apply(jid, server, req, log):
         # 2. backup through Crafty
         backup = None
         if req.get("backup", True):
-            bid, fname = crafty.run_backup(sid, log)
+            prog.set("backup", 0)
+            bid, fname = crafty.run_backup(sid, log, lambda f: prog.set("backup", f))
             backup = {"backup_id": bid, "file": fname}
         else:
             log("Skipping the Crafty backup (as asked)")
 
         # 3. stop
         known = _known_issues(sdir)
-        was_running = crafty.stop(sid, log)
+        expected = _expected_start(sdir)
+        prog.set("stop", 0)
+        was_running = crafty.stop(sid, log, lambda f: prog.set("stop", f))
 
         # 4. swap, keeping the old files for rollback
+        prog.set("swap", 0)
         rb = rollback_dir(sid, jid)
         os.makedirs(os.path.join(rb, "plugins"), exist_ok=True)
         manifest = {"job": jid, "time": time.time(), "server_jar": None, "plugins": [],
@@ -227,9 +283,9 @@ def _apply(jid, server, req, log):
         shutil.rmtree(stage, ignore_errors=True)
 
     # 5. start and read the log
-    start_after = req.get("start_after", "auto")
     if start_after is True or (start_after == "auto" and was_running):
-        res = _start_and_check(sid, sdir, log, [x["name"] for x, _, _ in items], known)
+        prog.set("start", 0)
+        res = _start_and_check(sid, sdir, log, [x["name"] for x, _, _ in items], known, prog, expected)
     else:
         log("Server was stopped before; leaving it stopped")
         res = {"_status": "done"}
@@ -269,7 +325,11 @@ def _rollback(jid, server, req, log):
                            "upgraded, so an older jar can't load it. Restore the Crafty backup instead "
                            "(or roll back with force if you know the world wasn't opened).")
     known = _known_issues(sdir)
-    was_running = crafty.stop(sid, log)
+    expected = _expected_start(sdir)
+    prog = Progress(jid, [("stop", "Stopping", 20), ("swap", "Restoring files", 10), ("start", "Starting", 70)])
+    prog.set("stop", 0)
+    was_running = crafty.stop(sid, log, lambda f: prog.set("stop", f))
+    prog.set("swap", 0)
     if m.get("server_jar"):
         jar = os.path.join(sdir, m["server_jar"]["file"])
         shutil.copy2(os.path.join(rb, "server.jar"), jar + ".craftsmith-new")
@@ -287,14 +347,19 @@ def _rollback(jid, server, req, log):
         log(f"{x['name']} back to {x['from']}")
     open(os.path.join(rb, "UNDONE"), "w").write(str(time.time()))
     if was_running or req.get("start_after"):
-        return _start_and_check(sid, sdir, log, [x["name"] for x in m["plugins"]], known)
+        prog.set("start", 0)
+        return _start_and_check(sid, sdir, log, [x["name"] for x in m["plugins"]], known, prog, expected)
     return {"_status": "done"}
 
 
 def _restore_backup(jid, server, req, log):
     """Restore a Crafty backup zip in place. req: {backup_id, file}"""
     sid = server["server_id"]
-    was_running = crafty.stop(sid, log)
+    prog = Progress(jid, [("stop", "Stopping", 10), ("restore", "Restoring backup", 60), ("start", "Starting", 30)])
+    prog.set("stop", 0)
+    was_running = crafty.stop(sid, log, lambda f: prog.set("stop", f))
+    prog.set("restore", 0)
+    t_restore = time.time()
     log(f"Asking Crafty to restore {req['file']}")
     crafty.restore_backup(sid, req["backup_id"], req["file"])
     # Crafty restores in a thread; wait until its status settles
@@ -304,10 +369,12 @@ def _restore_backup(jid, server, req, log):
         s = crafty.server(sid) or {}
         if not (s.get("status") or {}).get("backing_up") and not (s.get("status") or {}).get("updating"):
             break
+        prog.set("restore", min(0.95, (time.time() - t_restore) / 120))
         time.sleep(5)
     log("Restore finished")
     if was_running:
-        return _start_and_check(sid, planner.server_dir(server), log)
+        prog.set("start", 0)
+        return _start_and_check(sid, planner.server_dir(server), log, prog=prog)
     return {"_status": "done"}
 
 
@@ -316,16 +383,22 @@ def _power(jid, server, req, log):
     sdir = planner.server_dir(server)
     kind = req["action"]
     known = _known_issues(sdir)
+    expected = _expected_start(sdir)
+    prog = Progress(jid, [("stop", "Stopping", 100 if kind == "stop" else 20 if kind == "restart" else 0),
+                          ("start", "Starting", 0 if kind == "stop" else 80)])
+    if kind in ("stop", "restart"):
+        prog.set("stop", 0)
+        crafty.stop(sid, log, lambda f: prog.set("stop", f))
     if kind == "stop":
-        crafty.stop(sid, log)
         return {"_status": "done"}
-    if kind == "restart":
-        crafty.stop(sid, log)
-    return _start_and_check(sid, sdir, log, (), known)
+    prog.set("start", 0)
+    return _start_and_check(sid, sdir, log, (), known, prog, expected)
 
 
 def _backup(jid, server, req, log):
-    bid, fname = crafty.run_backup(server["server_id"], log)
+    prog = Progress(jid, [("backup", "Backing up", 100)])
+    prog.set("backup", 0)
+    bid, fname = crafty.run_backup(server["server_id"], log, lambda f: prog.set("backup", f))
     return {"backup": {"backup_id": bid, "file": fname}}
 
 

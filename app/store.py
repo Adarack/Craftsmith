@@ -23,6 +23,10 @@ def db():
                 created REAL, finished REAL, request TEXT, result TEXT, log TEXT DEFAULT '');
             CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
             """)
+            cols = {r[1] for r in _db.execute("PRAGMA table_info(jobs)")}
+            if "progress" not in cols:
+                _db.execute("ALTER TABLE jobs ADD COLUMN progress REAL DEFAULT 0")
+                _db.execute("ALTER TABLE jobs ADD COLUMN stage TEXT DEFAULT ''")
             # a job that was running when the container stopped can't still be running
             _db.execute("UPDATE jobs SET status='interrupted', finished=? WHERE status IN ('queued','running')", (time.time(),))
             _db.commit()
@@ -83,6 +87,10 @@ def job_log(jid, msg):
     _q("UPDATE jobs SET log = log || ? WHERE id=?", (line, jid))
 
 
+def job_progress(jid, pct, stage):
+    _q("UPDATE jobs SET progress=?, stage=? WHERE id=?", (round(max(0.0, min(100.0, pct)), 1), stage, jid))
+
+
 def job_set(jid, **kw):
     for k, v in kw.items():
         if k in ("result", "request"):
@@ -103,13 +111,13 @@ def job(jid):
 
 def jobs(server_id=None, limit=30):
     if server_id:
-        rows = _q("SELECT id, server_id, server_name, kind, status, created, finished, result FROM jobs WHERE server_id=? ORDER BY id DESC LIMIT ?", (server_id, limit))
+        rows = _q("SELECT id, server_id, server_name, kind, status, created, finished, progress, stage, result FROM jobs WHERE server_id=? ORDER BY id DESC LIMIT ?", (server_id, limit))
     else:
-        rows = _q("SELECT id, server_id, server_name, kind, status, created, finished, result FROM jobs ORDER BY id DESC LIMIT ?", (limit,))
+        rows = _q("SELECT id, server_id, server_name, kind, status, created, finished, progress, stage, result FROM jobs ORDER BY id DESC LIMIT ?", (limit,))
     for r in rows:
         r["result"] = json.loads(r["result"]) if r.get("result") else None
     return rows
 
 
 def active_job(server_id):
-    return _q("SELECT id, kind, status FROM jobs WHERE server_id=? AND status IN ('queued','running') ORDER BY id DESC LIMIT 1", (server_id,), one=True)
+    return _q("SELECT id, kind, status, progress, stage FROM jobs WHERE server_id=? AND status IN ('queued','running') ORDER BY id DESC LIMIT 1", (server_id,), one=True)
