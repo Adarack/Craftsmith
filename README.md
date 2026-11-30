@@ -64,6 +64,25 @@ don't support yet. The world gets upgraded on the first start and can't be downg
   each server's changes merge into one job (one backup, one stop and start, one log check), and the
   servers' jobs run one after another. It also shows the jobs running or waiting (a waiting job can be
   cancelled) and the recent jobs on every server.
+- **Runs the queue later.** A daily time (optionally only once nobody is online, within a window), or
+  "run each server as soon as it's empty".
+- **Warns players.** Before a running server stops, an in-game countdown (default 60 s, only when someone
+  is online, stopping early if everyone leaves). Velocity has no broadcast command, so a proxy's
+  countdown goes to the backend servers with players, unless a proxy command is set.
+- **Keeps its backups apart.** With a Crafty backup config named "Craftsmith" on a server (create it once
+  in Crafty as an admin), Craftsmith's backups only replace each other and never push out scheduled
+  ones; it keeps that config's "max backups" at the number in Settings. Other servers use the default.
+- **Rolls back settings too.** Each changed plugin's settings folder (up to a size limit) goes into the
+  rollback, and Roll back restores it.
+- **Shows what's new.** Release notes from Modrinth, Hangar, GitHub, GeyserMC and SpigotMC for updates
+  and in the install dialog.
+- **Brings dependencies along.** Installing an add-on can add the plugins it needs (Modrinth and Hangar
+  list them) to the same job.
+- **Survives restarts.** Jobs that were waiting or running when Craftsmith stopped are marked
+  interrupted (their server isn't left blocked) and can be run again.
+- **Reports to Discord** (with `DISCORD_WEBHOOK_URL`): each job's changes, failures and new log errors.
+- **Housekeeping.** Settings shows what rollback copies, removed add-ons, archives and leftovers take up,
+  with cleanup. Deleting a removed add-on can keep, archive or delete its settings folder.
 - **Holds, disables and controls servers.** You can hold a plugin at its current version, disable a
   plugin by moving it out of `plugins/` so it can be re-enabled later, and start, stop, restart or back
   up the server through Crafty.
@@ -133,6 +152,8 @@ The app is plain Python 3 standard library: no packages, no build step. It runs 
 ```sh
 CRAFTY_URL=... CRAFTY_TOKEN=... DATA_DIR=./data python3 app/server.py
 ```
+
+Tests (offline, no Crafty needed): `python3 -m unittest discover -s tests`. CI runs them before building.
 
 Releases: bump `VERSION`, then push to `main`. CI builds `ghcr.io/adarack/craftsmith:latest` and
 `:<version>` and creates a GitHub release.

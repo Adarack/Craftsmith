@@ -1,7 +1,7 @@
 """Background jobs: apply updates, roll back, and server power actions. One job at a time."""
 import json, os, queue, re, shutil, threading, time, zipfile
 
-import config, crafty, inventory, net, planner, sources, store
+import config, crafty, inventory, net, planner, settings, sources, store
 
 _q = queue.Queue()
 on_finished = None  # set by server.py: called with the server id after every job, in its own thread
@@ -40,9 +40,71 @@ def worker():
             log(f"FAILED: {e}")
             store.job_progress(jid, 100, "Failed")
             store.job_set(jid, status="failed", finished=time.time(), result={"error": str(e)})
+        try:
+            _notify(jid)
+        except Exception as e:
+            print(f"discord notify failed: {e}", flush=True)
         if on_finished:
             threading.Thread(target=on_finished, args=(server["server_id"],), daemon=True).start()
         _q.task_done()
+
+
+def recover():
+    """At startup: jobs that were waiting or running when Craftsmith stopped can't continue (the
+    waiting line lives in memory), so mark them interrupted instead of leaving their server blocked."""
+    n = 0
+    for j in store.jobs(limit=500):
+        if j["status"] in ("queued", "running"):
+            store.job_log(j["id"], "Craftsmith restarted before this job finished"
+                          + ("; check the server, it may have been left stopped" if j["status"] == "running" else ""))
+            store.job_progress(j["id"], 100, "Interrupted")
+            store.job_set(j["id"], status="interrupted", finished=time.time())
+            n += 1
+    shutil.rmtree(os.path.join(config.DATA_DIR, "staging"), ignore_errors=True)
+    return n
+
+
+def retry(jid):
+    """Run an interrupted, failed or cancelled job again with the same request."""
+    j = store.job(jid)
+    if not j:
+        raise KeyError(jid)
+    if j["status"] not in ("interrupted", "failed", "failed_start", "cancelled"):
+        raise ValueError("only an interrupted, failed or cancelled job can be run again")
+    server = crafty.server(j["server_id"])
+    if not server:
+        raise ValueError("that server isn't in Crafty any more")
+    return submit(server, j["kind"], j["request"] or {})
+
+
+def _notify(jid):
+    """Post a job's result to Discord (DISCORD_WEBHOOK_URL), if that's set up and switched on."""
+    if not config.DISCORD_WEBHOOK_URL or not settings.get()["notify_jobs"]:
+        return
+    j = store.job(jid)
+    if not j:
+        return
+    ok = j["status"] in ("done", "cancelled")
+    if j["kind"] in ("start", "stop", "restart", "backup") and ok:
+        return  # only changes, and power actions that went wrong
+    icon = {"done": "✅", "done_with_errors": "⚠️", "cancelled": "⏹️"}.get(j["status"], "❌")
+    r = j.get("result") or {}
+    m = r.get("manifest") or {}
+    lines = []
+    if m.get("server_jar"):
+        lines.append(f"server jar {m['server_jar']['from']} → {m['server_jar']['to']}")
+    lines += [f"{x['name']} {x['from']} → {x['to']}" for x in m.get("plugins") or []]
+    lines += [f"added {x['name']} {x['version']}" for x in m.get("added") or []]
+    lines += [f"removed {x['name']}" for x in m.get("removed") or []]
+    text = f"{icon} **{j['server_name']}**: {j['kind']} {j['status'].replace('_', ' ')}"
+    if lines:
+        text += "\n" + "\n".join("• " + l for l in lines[:12]) + (f"\n…and {len(lines) - 12} more" if len(lines) > 12 else "")
+    if r.get("error"):
+        text += f"\n{r['error'][:400]}"
+    if r.get("new_issues"):
+        text += f"\n{len(r['new_issues'])} new error(s) in the log: " + "; ".join(
+            (i.get("subject") or i.get("kind") or "")[:80] for i in r["new_issues"][:3])
+    net.post_json(config.DISCORD_WEBHOOK_URL, {"content": text[:1900]})
 
 
 def cancel(jid):
@@ -86,6 +148,9 @@ class Progress:
             store.job_progress(self.jid, pct, label)
             self._last = (pct, label, time.time())
 
+    def label(self, text):
+        store.job_progress(self.jid, max(0.0, self._last[0]), text)
+
     def finish(self, label="Finished"):
         store.job_progress(self.jid, 100, label)
 
@@ -97,6 +162,16 @@ def _expected_start(sdir):
 
 
 # ---------------------------------------------------------------- helpers
+
+def _write_json(path, data):
+    with open(path, "w") as f:
+        json.dump(data, f, indent=1)
+
+
+def _read_json(path):
+    with open(path) as f:
+        return json.load(f)
+
 
 def _chown_like(path, ref):
     try:
@@ -163,6 +238,129 @@ def _start_and_check(sid, sdir, log, changed_names=(), known=None, prog=None, ex
     elif new:
         status = "done_with_errors"
     return {"started": h["started"], "issues": issues, "new_issues": new, "issues_from_changes": ours, "_status": status}
+
+
+def _fmt_secs(t):
+    if t >= 60 and t % 60 == 0:
+        return f"{t // 60} minute" + ("s" if t != 60 else "")
+    return f"{t} second" + ("s" if t != 1 else "")
+
+
+def _kind_of(server):
+    try:
+        return inventory.server_kind(inventory.identify_jar(os.path.join(planner.server_dir(server), server.get("executable") or "")))
+    except Exception:
+        return None
+
+
+def warn_players(server, log, prog=None):
+    """Count down in-game before a running server stops, when anyone is online. Proxies have no
+    built-in broadcast, so their countdown goes to the backend servers with players (or the proxy
+    command set in Settings)."""
+    s = settings.get()
+    total = int(s["warn_seconds"] or 0)
+    sid = server["server_id"]
+    if total <= 0:
+        return
+    try:
+        online = crafty.players(sid)
+    except crafty.CraftyError as e:
+        log(f"Couldn't read the player count ({e}); not warning")
+        return
+    if not online:
+        return
+    targets = []
+    if _kind_of(server) not in sources.PROXIES:
+        targets = [(sid, "say {msg}")]
+    elif s["warn_proxy_command"]:
+        targets = [(sid, s["warn_proxy_command"])]
+    else:
+        for o in planner.list_servers():
+            try:
+                if o["server_id"] != sid and _kind_of(o) not in sources.PROXIES and crafty.players(o["server_id"]):
+                    targets.append((o["server_id"], "say {msg}"))
+            except Exception:
+                pass
+        if not targets:
+            log(f"{online} player(s) on the proxy, but no backend server reports them and no proxy broadcast "
+                "command is set in Settings; not warning")
+            return
+    marks = sorted({m for m in (600, 300, 120, 60, 30, 10, 5) if m < total} | {total}, reverse=True)
+    log(f"{online} player(s) online; counting down {_fmt_secs(total)} in-game")
+    for k, m in enumerate(marks):
+        msg = s["warn_message"].replace("{time}", _fmt_secs(m))
+        for tsid, tmpl in targets:
+            try:
+                crafty.command(tsid, tmpl.replace("{msg}", msg))
+            except crafty.CraftyError as e:
+                log(f"Couldn't send the in-game warning ({e}); stopping without it")
+                return
+        if prog:
+            prog.label(f"Warning players ({_fmt_secs(m)})")
+        t_end = time.time() + (m - (marks[k + 1] if k + 1 < len(marks) else 0))
+        while time.time() < t_end:
+            time.sleep(min(5, max(0.1, t_end - time.time())))
+            try:
+                if not crafty.players(sid):
+                    log("Everyone has left; stopping now")
+                    return
+            except crafty.CraftyError:
+                pass
+
+
+def _stop(server, log, prog=None):
+    """Warn players, then stop. Returns whether the server was running."""
+    sid = server["server_id"]
+    if not crafty.is_running(sid):
+        return False
+    warn_players(server, log, prog)
+    if prog:
+        prog.set("stop", 0)
+    return crafty.stop(sid, log, (lambda f: prog.set("stop", f)) if prog else None)
+
+
+def _data_dir(sdir, x):
+    """A plugin's settings folder name under plugins/ (Paper: its name; Velocity: its id)."""
+    for n in (x.get("name"), x.get("id")):
+        if n:
+            d = os.path.join(sdir, "plugins", n)
+            if os.path.isdir(d) and not os.path.islink(d):
+                return n
+    return None
+
+
+def _dir_size(path, cap=None):
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+            if cap is not None and total > cap:
+                return total
+    return total
+
+
+def _snapshot_configs(sdir, plugins, rb, manifest, log):
+    """Copy each changed plugin's settings folder into the rollback: a newer version often rewrites
+    its config on first start, and the older jar may not read that."""
+    cap = int(settings.get()["config_snapshot_mb"]) * 1048576
+    if cap <= 0:
+        return
+    for x in plugins:
+        n = _data_dir(sdir, x)
+        if not n:
+            continue
+        src = os.path.join(sdir, "plugins", n)
+        size = _dir_size(src, cap)
+        if size > cap:
+            log(f"Not saving {x['name']}'s settings folder for rollback: it's over {cap // 1048576} MB")
+            continue
+        shutil.copytree(src, os.path.join(rb, "configs", n), symlinks=True)
+        manifest.setdefault("configs", []).append({"dir": n, "name": x["name"]})
+    if manifest.get("configs"):
+        log("Saved settings folders for rollback: " + ", ".join(c["dir"] for c in manifest["configs"]))
 
 
 def _plugin_name_in(path):
@@ -243,21 +441,40 @@ def _apply(jid, server, req, log):
     if p["mc_change"] and not srv:
         raise RuntimeError("changing the Minecraft version needs the server jar update selected")
 
-    # new add-ons: resolve the exact versions now
+    # new add-ons: resolve the exact versions now, plus the plugins they need (with_deps)
     kind, proxy = p["kind"], p["kind"] in sources.PROXIES
+    stay = [x for x in p["plugins"] if x["file"] not in rm]
     adds = []  # [spec, candidate, descriptor, file name]
-    for spec in req.get("installs") or []:
+    pending = [dict(s) for s in req.get("installs") or []]
+    seen = {(s["source"], s["ref"]) for s in pending}
+    while pending:
+        spec = pending.pop(0)
         opts = sources.versions(spec["source"], spec["ref"], kind, None if proxy else p["target"], None, 5)
-        c = next((v for v in opts if v.get("key") == spec["key"] and v.get("url")), None)
+        c = _pick_version(opts, spec.get("key"))
+        label = spec.get("title") or spec["ref"]
         if not c:
-            raise RuntimeError(f"{spec.get('title') or spec['ref']}: version {spec['key']} isn't offered for download any more")
+            if spec.get("dep_of"):
+                raise RuntimeError(f"{spec['dep_of']} needs {label}, but {sources.STORE_NAMES.get(spec['source'], spec['source'])} "
+                                   "has no version Craftsmith can download for this server")
+            raise RuntimeError(f"{label}: version {spec['key']} isn't offered for download any more")
         adds.append([spec, c, None, None])
+        if spec.get("with_deps"):
+            for dep in c.get("requires") or []:
+                k = (dep["source"], dep["ref"])
+                if k in seen or _dep_installed(dep, stay):
+                    continue
+                seen.add(k)
+                title = dep.get("title") or (sources.modrinth_project(dep["ref"]) or {}).get("title") if dep["source"] == "modrinth" else dep["ref"]
+                log(f"{label} needs {title or dep['ref']}; adding it to this job")
+                pending.append({"source": dep["source"], "ref": dep["ref"], "key": None, "title": title or dep["ref"],
+                                "dep_of": label, "with_deps": True})
+        if len(adds) > 25:
+            raise RuntimeError("more than 25 add-ons with their dependencies; install them in smaller batches")
 
     if not items and not srv and not adds and not rm:
         return {"message": "nothing to do", "_status": "done"}
 
     # what stays installed, to check dependencies both ways
-    stay = [x for x in p["plugins"] if x["file"] not in rm]
     have = {}
     for x in stay:
         for n in (x.get("name"), x.get("id")):
@@ -303,12 +520,18 @@ def _apply(jid, server, req, log):
             spec, c = a[0], a[1]
             prog.set("download", done_dl / n_dl)
             dest = os.path.join(stage, f"a_{k}.jar")
+            a.append(dest)
             log(f"Downloading {spec.get('title') or spec['ref']} {c['version']} (new)" + ("" if c.get("hashes") else " (source gives no checksum)"))
             net.download(c["url"], dest, c.get("hashes"))
             d = inventory.read_descriptor(dest)
             if not d or not d.get("name"):
                 raise RuntimeError(f"{spec.get('title') or spec['ref']}: the download isn't a plugin jar")
             name = d["name"]
+            if spec.get("dep_of") and (name.lower() in have or (d.get("id") or "").lower() in have or name.lower() in new_names):
+                log(f"{name} is already there; not adding it again")
+                a[3] = ""  # skip
+                done_dl += 1
+                continue
             if name.lower() in have or (d.get("id") or "").lower() in have:
                 raise RuntimeError(f"{name} is already installed ({have.get(name.lower()) or have.get(d['id'].lower())}). "
                                    "Use Updates & versions to change its version.")
@@ -326,7 +549,8 @@ def _apply(jid, server, req, log):
                 if n:
                     new_names[n.lower()] = fname
             done_dl += 1
-        for spec, c, d, fname in adds:
+        adds = [a for a in adds if a[3] != ""]
+        for spec, c, d, fname, _ in adds:
             need = [x for x in d.get("depend") or [] if x.lower() not in have and x.lower() not in new_names]
             if need:
                 raise RuntimeError(f"{d['name']} needs {', '.join(need)}, which isn't installed. Add it to the batch or install it first.")
@@ -350,7 +574,7 @@ def _apply(jid, server, req, log):
         was_running = running_now
         if need_stop:
             prog.set("stop", 0)
-            was_running = crafty.stop(sid, log, lambda f: prog.set("stop", f))
+            was_running = _stop(server, log, prog)
 
         # 4. swap, keeping the old files for rollback
         prog.set("swap", 0)
@@ -370,6 +594,7 @@ def _apply(jid, server, req, log):
                                       "from": f"{p['jar'].get('project')} {p['jar'].get('version')} build {p['jar'].get('build')}",
                                       "to": f"{srv['project']} {srv['version']} build {srv['build']}"}
             log(f"Server jar: {manifest['server_jar']['from']} -> {manifest['server_jar']['to']}")
+        _snapshot_configs(sdir, [x for x, _, _ in items], rb, manifest, log)
         for x, c, new_name in items:
             path = os.path.join(sdir, "plugins", x["file"])
             new_path = os.path.join(sdir, "plugins", new_name)
@@ -395,10 +620,10 @@ def _apply(jid, server, req, log):
                 shutil.move(path, os.path.join(dd, f))
                 manifest["removed"].append({"file": f, "name": x["name"], "version": x.get("version")})
                 log(f"Removed {x['name']} ({f}); it's kept under Removed add-ons")
-        for k, (spec, c, d, fname) in enumerate(adds):
+        for spec, c, d, fname, staged in adds:
             target = os.path.join(sdir, "plugins", fname)
             tmp = target + ".craftsmith-new"
-            shutil.copyfile(os.path.join(stage, f"a_{k}.jar"), tmp)
+            shutil.copyfile(staged, tmp)
             _chown_like(tmp, os.path.join(sdir, "plugins"))
             os.replace(tmp, target)
             manifest["added"].append({"file": fname, "name": d["name"], "version": c["version"]})
@@ -406,7 +631,7 @@ def _apply(jid, server, req, log):
             # keep updating it from where it came from (built-in sources already know their plugins)
             if d["name"].lower() not in sources.KNOWN and d["name"].lower() not in store.links():
                 store.set_link(d["name"], spec["source"], spec["ref"])
-        json.dump(manifest, open(os.path.join(rb, "manifest.json"), "w"), indent=1)
+        _write_json(os.path.join(rb, "manifest.json"), manifest)
         _prune_rollbacks(sid)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
@@ -426,9 +651,33 @@ def _apply(jid, server, req, log):
     return res
 
 
+def _pick_version(opts, key):
+    """An exact version by key, or (key None, for a dependency) the newest that declares this
+    Minecraft version, else the newest."""
+    ok = [v for v in opts if v.get("url")]
+    if key:
+        return next((v for v in ok if v.get("key") == key), None)
+    return next((v for v in ok if v.get("mc_ok") is not False), ok[0] if ok else None)
+
+
+def _dep_installed(dep, plugins):
+    norm = lambda s: re.sub(r"[^a-z0-9]", "", (s or "").lower())
+    ref = (dep.get("ref") or "").lower()
+    for x in plugins:
+        if dep["source"] == "modrinth" and (x.get("modrinth_project") or "").lower() == ref:
+            return True
+        if x.get("source") == dep["source"] and (x.get("ref") or "").split("@")[0].lower() == ref:
+            return True
+        if norm(x.get("name")) and norm(x.get("name")) in (norm(dep.get("ref")), norm(dep.get("title"))):
+            return True
+    return False
+
+
 def _install(jid, server, req, log):
     """The Add-ons tab's Install: req {source, ref, key, restart, backup}."""
-    return _apply(jid, server, {"installs": [{"source": req["source"], "ref": req["ref"], "key": req["key"]}],
+    specs = req.get("installs") or [{"source": req["source"], "ref": req["ref"], "key": req["key"],
+                                      "with_deps": bool(req.get("with_deps", True))}]
+    return _apply(jid, server, {"installs": specs,
                                 "backup": bool(req.get("backup")), "restart": bool(req.get("restart"))}, log)
 
 
@@ -441,7 +690,7 @@ def _remove(jid, server, req, log):
 def _prune_rollbacks(sid):
     base = os.path.join(config.DATA_DIR, "rollback", sid)
     jobs = sorted((d for d in os.listdir(base) if d.isdigit()), key=int)
-    for d in jobs[:-config.KEEP_ROLLBACKS]:
+    for d in jobs[:-int(settings.get()["keep_rollbacks"])]:
         shutil.rmtree(os.path.join(base, d), ignore_errors=True)
 
 
@@ -451,7 +700,7 @@ def rollbacks(sid):
     if os.path.isdir(base):
         for d in sorted((d for d in os.listdir(base) if d.isdigit()), key=int, reverse=True):
             try:
-                m = json.load(open(os.path.join(base, d, "manifest.json")))
+                m = _read_json(os.path.join(base, d, "manifest.json"))
                 m["undone"] = os.path.exists(os.path.join(base, d, "UNDONE"))
                 out.append(m)
             except (OSError, ValueError):
@@ -464,7 +713,7 @@ def _rollback(jid, server, req, log):
     sid = server["server_id"]
     sdir = planner.server_dir(server)
     rb = rollback_dir(sid, req["job"])
-    m = json.load(open(os.path.join(rb, "manifest.json")))
+    m = _read_json(os.path.join(rb, "manifest.json"))
     if m.get("mc_from") and m.get("mc_to") and m["mc_from"] != m["mc_to"] and not req.get("force"):
         raise RuntimeError(f"job {req['job']} moved Minecraft {m['mc_from']} -> {m['mc_to']}; the world has been "
                            "upgraded, so an older jar can't load it. Restore the Crafty backup instead "
@@ -473,8 +722,17 @@ def _rollback(jid, server, req, log):
     expected = _expected_start(sdir)
     prog = Progress(jid, [("stop", "Stopping", 20), ("swap", "Restoring files", 10), ("start", "Starting", 70)])
     prog.set("stop", 0)
-    was_running = crafty.stop(sid, log, lambda f: prog.set("stop", f))
+    was_running = _stop(server, log, prog)
     prog.set("swap", 0)
+    for c in m.get("configs") or []:
+        cur = os.path.join(sdir, "plugins", c["dir"])
+        if os.path.isdir(cur):
+            keep = os.path.join(rb, "configs-before-rollback", c["dir"])
+            shutil.rmtree(keep, ignore_errors=True)
+            os.makedirs(os.path.dirname(keep), exist_ok=True)
+            shutil.move(cur, keep)
+        shutil.copytree(os.path.join(rb, "configs", c["dir"]), cur, symlinks=True)
+        log(f"{c['name']}'s settings folder back to how it was before job {req['job']}")
     if m.get("server_jar"):
         jar = os.path.join(sdir, m["server_jar"]["file"])
         shutil.copy2(os.path.join(rb, "server.jar"), jar + ".craftsmith-new")
@@ -505,7 +763,8 @@ def _rollback(jid, server, req, log):
         _chown_like(path + ".craftsmith-new", path if os.path.exists(path) else os.path.join(sdir, "plugins"))
         os.replace(path + ".craftsmith-new", path)
         log(f"{x['name']} back to {x['from']}")
-    open(os.path.join(rb, "UNDONE"), "w").write(str(time.time()))
+    with open(os.path.join(rb, "UNDONE"), "w") as f:
+        f.write(str(time.time()))
     if was_running or req.get("start_after"):
         prog.set("start", 0)
         return _start_and_check(sid, sdir, log, [x["name"] for x in m["plugins"] + (m.get("added") or [])], known, prog, expected)
@@ -517,7 +776,7 @@ def _restore_backup(jid, server, req, log):
     sid = server["server_id"]
     prog = Progress(jid, [("stop", "Stopping", 10), ("restore", "Restoring backup", 60), ("start", "Starting", 30)])
     prog.set("stop", 0)
-    was_running = crafty.stop(sid, log, lambda f: prog.set("stop", f))
+    was_running = _stop(server, log, prog)
     prog.set("restore", 0)
     t_restore = time.time()
     log(f"Asking Crafty to restore {req['file']}")
@@ -548,7 +807,7 @@ def _power(jid, server, req, log):
                           ("start", "Starting", 0 if kind == "stop" else 80)])
     if kind in ("stop", "restart"):
         prog.set("stop", 0)
-        crafty.stop(sid, log, lambda f: prog.set("stop", f))
+        _stop(server, log, prog)
     if kind == "stop":
         return {"_status": "done"}
     prog.set("start", 0)

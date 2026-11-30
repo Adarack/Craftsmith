@@ -1,14 +1,15 @@
 """Craftsmith web UI + JSON API (stdlib http.server)."""
-import json, os, re, threading, time, traceback, urllib.parse
+import datetime, json, os, re, threading, time, traceback, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import addons, config, crafty, jobs, net, planner, sources, store
+import addons, config, crafty, housekeeping, jobs, net, planner, settings, sources, store
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _plans = {}  # (sid, target) -> (time, plan)
 _plans_lock = threading.Lock()
 _summary_lock = threading.Lock()
 _queue_lock = threading.Lock()
+_pending_lock = threading.Lock()
 QUEUE_KINDS = ("apply", "install", "remove")
 PLAN_TTL = 600
 
@@ -83,7 +84,14 @@ def _addon_overview(sid):
     return {"id": o["id"], "name": o["name"], "running": o.get("running"), "error": o.get("error"),
             "kind": o.get("kind"), "project": j.get("project"), "mc": j.get("mc"), "version": j.get("version"),
             "plugins": [{k: p.get(k) for k in keep} for p in o.get("plugins") or []],
-            "disabled": o.get("disabled") or [], "job": o.get("job")}
+            "disabled": o.get("disabled") or [], "removed": _removed(sid), "job": o.get("job")}
+
+
+def _removed(sid):
+    try:
+        return housekeeping.removed(get_server(sid))
+    except Exception:
+        return []
 
 
 # ---------------------------------------------------------------- the queue: changes saved to run later
@@ -171,6 +179,105 @@ def queue_run(sid=None):
                 out.append({"id": s, "name": its[0].get("server_name"), "error": str(e), "items": len(its)})
         store.kv_set("queue", [it for it in q if it["id"] not in started])
     return out
+
+
+# ---------------------------------------------------------------- running the queue later
+
+def schedule_due(sched, now, last_day):
+    """(window start, window end) when the daily run should begin at `now`, else None."""
+    if not sched.get("enabled"):
+        return None
+    h, m = (int(x) for x in sched["time"].split(":"))
+    at = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    end = at + datetime.timedelta(minutes=int(sched.get("window_minutes", 120)))
+    if at <= now < end and last_day != at.date().isoformat():
+        return at, end
+    return None
+
+
+def next_scheduled(sched, now):
+    if not sched.get("enabled"):
+        return None
+    h, m = (int(x) for x in sched["time"].split(":"))
+    at = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    return at if at > now else at + datetime.timedelta(days=1)
+
+
+def queue_note(text):
+    notes = store.kv_get("queue_notes", []) or []
+    store.kv_set("queue_notes", ([{"time": time.time(), "text": text}] + notes)[:12])
+
+
+def set_pending(sids, when_empty=True, until=None, why="manual"):
+    with _pending_lock:
+        pend = store.kv_get("queue_pending", {}) or {}
+        for s in sids:
+            pend[s] = {"when_empty": when_empty, "until": until, "why": why, "since": time.time()}
+        store.kv_set("queue_pending", pend)
+
+
+def cancel_pending(sid=None):
+    with _pending_lock:
+        pend = store.kv_get("queue_pending", {}) or {}
+        pend = {k: v for k, v in pend.items() if sid and k != sid}
+        store.kv_set("queue_pending", pend)
+
+
+def queue_tick(now=None):
+    """Once a minute: start the daily scheduled run, and run servers that are waiting to be empty."""
+    now = now or datetime.datetime.now()
+    q = queue_items()
+    sched = settings.get()["schedule"]
+    due = schedule_due(sched, now, store.kv_get("queue_sched_day"))
+    if due:
+        store.kv_set("queue_sched_day", due[0].date().isoformat())
+        sids = sorted({it["server_id"] for it in q})
+        if sids:
+            set_pending(sids, bool(sched.get("when_empty")), due[1].timestamp(), "schedule")
+            queue_note(f"Scheduled run started for {len(sids)} server(s)"
+                       + (" (each waits until nobody is online)" if sched.get("when_empty") else ""))
+    with _pending_lock:
+        pend = store.kv_get("queue_pending", {}) or {}
+    ready, drop = [], []
+    for sid, pd in pend.items():
+        its = [it for it in q if it["server_id"] == sid]
+        if not its:
+            drop.append(sid)
+            continue
+        if store.active_job(sid):
+            continue
+        if pd.get("until") and now.timestamp() > pd["until"]:
+            drop.append(sid)
+            queue_note(f"{its[0]['server_name']}: players were online the whole window, so its changes stay queued")
+            continue
+        if pd.get("when_empty"):
+            try:
+                if crafty.players(sid):
+                    continue
+            except Exception:
+                continue
+        ready.append(sid)
+    for sid in ready:
+        for r in queue_run(sid):
+            queue_note(f"{r['name']}: " + (f"started job {r['job']} ({r['items']} change(s))" if r.get("job") else f"couldn't start: {r['error']}"))
+        drop.append(sid)
+    if drop:
+        with _pending_lock:
+            pend = store.kv_get("queue_pending", {}) or {}
+            for sid in drop:
+                pend.pop(sid, None)
+            store.kv_set("queue_pending", pend)
+
+
+def queue_scheduler():
+    time.sleep(15)
+    while True:
+        try:
+            if crafty.configured():
+                queue_tick()
+        except Exception:
+            traceback.print_exc()
+        time.sleep(30)
 
 
 def summarize(p):
@@ -345,9 +452,44 @@ class H(BaseHTTPRequestHandler):
                 raise ValueError("source and ref are required")
             proxy = kind in sources.PROXIES
             vs = [v for v in sources.versions(src, ref, kind, None if proxy else mc, None, 5) if v.get("url")]
+            ids = sorted({d["ref"] for v in vs for d in v.get("requires") or [] if d["source"] == "modrinth" and not d.get("title")})
+            if ids:
+                try:
+                    titles = {x["id"]: x["title"] for x in net.get_json(f"{sources.MODRINTH}/projects?" + net.qs(ids=ids), 3600) or []}
+                    for v in vs:
+                        for d in v.get("requires") or []:
+                            d.setdefault("title", titles.get(d["ref"]))
+                except Exception:
+                    pass
             return self._send(200, {"versions": vs, "kind": kind, "mc": mc, "running": o.get("running")})
         if path == "/api/queue" and method == "GET":
-            return self._send(200, {"items": queue_items(), "jobs": store.jobs(limit=40)})
+            sched = settings.get()["schedule"]
+            nxt = next_scheduled(sched, datetime.datetime.now())
+            return self._send(200, {"items": queue_items(), "jobs": store.jobs(limit=40),
+                                    "pending": store.kv_get("queue_pending", {}) or {},
+                                    "notes": store.kv_get("queue_notes", []) or [], "schedule": sched,
+                                    "next_run": nxt.timestamp() if nxt else None})
+        if path == "/api/settings":
+            if method == "POST":
+                settings.update(self._body())
+            own = []
+            if settings.get()["backup_mode"] == "own" and crafty.configured():
+                for s in planner.list_servers():
+                    try:
+                        conf, problem = crafty.own_backup_status(s["server_id"])
+                    except Exception as e:
+                        conf, problem = None, str(e)
+                    own.append({"id": s["server_id"], "name": s.get("server_name"), "ok": bool(conf), "problem": problem,
+                                "keeps": (conf or {}).get("max_backups")})
+            return self._send(200, {"settings": settings.get(), "discord": bool(config.DISCORD_WEBHOOK_URL),
+                                    "env_backup_name": config.CRAFTY_BACKUP_NAME, "own_backups": own})
+        if path == "/api/storage" and method == "GET":
+            names = {s["server_id"]: s.get("server_name") for s in planner.list_servers()}
+            return self._send(200, housekeeping.usage(names))
+        if path == "/api/storage/clean" and method == "POST":
+            b = self._body()
+            keep = b.get("keep")
+            return self._send(200, {"freed": housekeeping.clean(b.get("area"), None if keep is None else int(keep), b.get("server"))})
         if path.startswith("/api/queue/") and method == "POST":
             b, act = self._body(), path.rsplit("/", 1)[1]
             if act == "add":
@@ -364,13 +506,23 @@ class H(BaseHTTPRequestHandler):
                         q[i], q[j] = q[j], q[i]
                     return q
                 return self._send(200, {"items": queue_edit(mv)})
+            if act == "when-empty":
+                q = queue_items()
+                sids = [b["server"]] if b.get("server") else sorted({it["server_id"] for it in q})
+                if b.get("cancel"):
+                    cancel_pending(b.get("server"))
+                else:
+                    set_pending([s for s in sids if any(it["server_id"] == s for it in q)])
+                return self._send(200, {"pending": store.kv_get("queue_pending", {}) or {}})
             if act == "run":
                 return self._send(200, {"started": queue_run(b.get("server") or None), "items": queue_items()})
             raise KeyError(path)
-        m = re.fullmatch(r"/api/jobs/(\d+)/cancel", path)
+        m = re.fullmatch(r"/api/jobs/(\d+)/(cancel|retry)", path)
         if method == "POST" and m:
-            jobs.cancel(int(m.group(1)))
-            return self._send(200, {"ok": True})
+            if m.group(2) == "cancel":
+                jobs.cancel(int(m.group(1)))
+                return self._send(200, {"ok": True})
+            return self._send(200, {"job": jobs.retry(int(m.group(1)))})
         m = re.fullmatch(r"/api/jobs/(\d+)", path)
         if method == "GET" and m:
             j = store.job(int(m.group(1)))
@@ -389,7 +541,7 @@ class H(BaseHTTPRequestHandler):
         if method == "GET" and sub == "jobs":
             return self._send(200, {"jobs": store.jobs(sid), "rollbacks": jobs.rollbacks(sid)})
         if method == "GET" and sub == "backups":
-            conf = crafty.pick_backup(sid)
+            conf = crafty.pick_backup(sid, lambda m: None, create=False)
             files = sorted((str(f).rsplit("/", 1)[-1] for f in crafty.backup_files(sid, conf["backup_id"])), reverse=True) if conf else []
             return self._send(200, {"config": conf, "files": files[:30]})
         if method != "POST":
@@ -423,9 +575,9 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"job": jobs.submit(server, "remove", {
                 "files": files, "restart": bool(b.get("restart")), "backup": bool(b.get("backup"))})})
         if sub == "purge":
-            jobs.purge_plugin(server, b["file"])
+            r = housekeeping.purge(server, b["file"], b.get("folder") or "keep")
             refresh_later(sid)
-            return self._send(200, {"ok": True})
+            return self._send(200, r)
         if sub == "rollback":
             forget(sid)
             return self._send(200, {"job": jobs.submit(server, "rollback", {"job": int(b["job"]), "force": bool(b.get("force"))})})
@@ -455,8 +607,12 @@ class H(BaseHTTPRequestHandler):
 
 def main():
     store.db()
+    n = jobs.recover()
+    if n:
+        print(f"Marked {n} unfinished job(s) from before the restart as interrupted", flush=True)
     jobs.on_finished = refresh_server
     jobs.start_worker()
+    threading.Thread(target=queue_scheduler, daemon=True, name="queue-scheduler").start()
     threading.Thread(target=scheduler, daemon=True, name="scheduler").start()
     print(f"Craftsmith {config.VERSION} on :{config.PORT} (Crafty: {config.CRAFTY_URL or 'not set'})", flush=True)
     ThreadingHTTPServer(("0.0.0.0", config.PORT), H).serve_forever()

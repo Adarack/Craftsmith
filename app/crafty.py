@@ -1,7 +1,7 @@
 """Crafty Controller 4 API client (v2 API)."""
 import json, os, time, zipfile
 
-import config, net
+import config, net, settings
 
 
 class CraftyError(Exception):
@@ -50,6 +50,17 @@ def is_running(sid):
     return bool(stats(sid).get("running"))
 
 
+def players(sid):
+    """Players online (0 when the server is stopped)."""
+    st = stats(sid)
+    return int(st.get("online") or 0) if st.get("running") else 0
+
+
+def command(sid, text):
+    """Type a command into the server's console (needs the Commands permission)."""
+    return _call("POST", f"/servers/{sid}/stdin", text)
+
+
 def action(sid, name, action_id=None):
     path = f"/servers/{sid}/action/{name}" + (f"/{action_id}" if action_id else "")
     return _call("POST", path)
@@ -69,7 +80,46 @@ def restore_backup(sid, bid, filename):
     return _call("POST", f"/servers/{sid}/backups/backup/{bid}", {"filename": filename, "inPlace": True})
 
 
-def pick_backup(sid):
+def own_backup_status(sid):
+    """Craftsmith's own backup config on this server: (config or None, problem or None)."""
+    name = settings.get()["backup_name"]
+    mine = next((c for c in backups(sid) if c.get("backup_name") == name), None)
+    if not mine:
+        return None, f"no backup config named '{name}' yet"
+    if not (mine.get("backup_location") or "").strip():
+        # Crafty only sets a folder when an admin creates the config; without one it writes the
+        # zips inside its own container, where they're lost when the container is recreated
+        return None, f"'{name}' has no backup folder; delete it and create it again in Crafty as an admin"
+    return mine, None
+
+
+def _own_backup(sid, log, sync=True):
+    """Craftsmith's own backup config, so its backups only replace each other and never push out your
+    scheduled ones. Crafty only gives a config a proper folder when an admin creates it in Crafty's web
+    UI (an API key without superuser rights gets an empty folder), so Craftsmith uses it but doesn't
+    create it. It keeps its "max backups" at the number set in Settings."""
+    mine, problem = own_backup_status(sid)
+    if problem:
+        raise CraftyError(problem)
+    keep = int(settings.get()["backup_keep"])
+    if sync and int(mine.get("max_backups") or 0) != keep:
+        try:
+            _call("PATCH", f"/servers/{sid}/backups/backup/{mine['backup_id']}", {"max_backups": keep})
+            mine["max_backups"] = keep
+            log(f"Backup config '{mine['backup_name']}' now keeps {keep}")
+        except CraftyError as e:
+            log(f"Couldn't change how many backups '{mine['backup_name']}' keeps: {e}")
+    return mine
+
+
+def pick_backup(sid, log=print, create=True):
+    """The backup config Craftsmith uses. create=False only looks (changes nothing in Crafty)."""
+    if settings.get()["backup_mode"] == "own":
+        try:
+            return _own_backup(sid, log, sync=create)
+        except CraftyError as e:
+            if create:
+                log(f"Not using Craftsmith's own backup config ({e}); using Crafty's default backup instead")
     confs = backups(sid)
     if not confs:
         return None
@@ -101,13 +151,30 @@ def _zip_complete(path):
         return False
 
 
+def _visible(path):
+    """Whether Craftsmith can see this folder: it exists, or (a config's first backup) it would be
+    created inside a mounted folder."""
+    if not os.path.isabs(path):
+        return False
+    if os.path.isdir(path):
+        return True
+    p = path
+    while p not in ("/", "") and not os.path.isdir(p):
+        p = os.path.dirname(p)
+    while p not in ("/", ""):
+        if os.path.ismount(p):
+            return True
+        p = os.path.dirname(p)
+    return False
+
+
 def run_backup(sid, log=print, progress=None):
     """Run Crafty's backup and wait until the new zip is complete. Returns (backup_id, file name).
 
     Crafty 4.11 doesn't flag zip backups as running (status.backing_up stays false) and writes the
     zip under its final name, so completion is judged from the file itself. That needs Crafty's
     backups folder mounted here (read-only is enough) at the path Crafty reports."""
-    conf = pick_backup(sid)
+    conf = pick_backup(sid, log)
     if not conf:
         raise CraftyError("this server has no backup configured in Crafty")
     bid = conf["backup_id"]
@@ -119,7 +186,7 @@ def run_backup(sid, log=print, progress=None):
         raise CraftyError(f"backup '{conf.get('backup_name')}' has 'shutdown during backup' on; "
                           "Crafty's backup thread crashes with it. Turn it off in Crafty")
     loc = config.map_path(os.path.join(conf.get("backup_location") or "", bid))
-    if not os.path.isdir(loc):
+    if not _visible(loc):
         raise CraftyError(f"Crafty's backup folder {loc} isn't mounted in this container, so Craftsmith "
                           "can't tell when the backup has finished. Mount Crafty's backups folder there (read-only)")
     before = {str(f) for f in backup_files(sid, bid)}

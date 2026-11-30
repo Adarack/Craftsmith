@@ -17,6 +17,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check the Python compiles
         run: python3 -m py_compile app/*.py
+      - name: Run the tests (offline; no Crafty or network needed)
+        run: python3 -m unittest discover -s tests -v
       - name: Read the version
         id: version
         run: |

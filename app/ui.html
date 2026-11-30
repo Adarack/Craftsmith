@@ -110,7 +110,7 @@ async function api(path, body){
 }
 let state = {servers:[], sel:null, plan:null, target:null,
   addons:{q:"", source:"all", res:null, loading:false, error:null, sid:null, targets:null, followSel:true}};
-const TABS = {updates:"Updates & versions", addons:"Add-ons", queue:"Queue"};
+const TABS = {updates:"Updates & versions", addons:"Add-ons", queue:"Queue", settings:"Settings"};
 state.tab = TABS[location.hash.slice(1)] ? location.hash.slice(1) : "updates";
 state.queue = {items:[], jobs:[]};
 function drawTabs(){
@@ -120,11 +120,12 @@ function drawTabs(){
 }
 function setTab(t){
   state.tab = t; history.replaceState(null, "", "#"+t); drawTabs();
-  if(t==="queue" || state.plan) renderView();
+  if(t==="queue" || t==="settings" || state.plan) renderView();
 }
 window.addEventListener("hashchange", ()=>{ const t=location.hash.slice(1); if(TABS[t] && t!==state.tab) setTab(t); });
 function renderView(){
-  if(state.tab==="queue") renderQueue();
+  if(state.tab==="settings") renderSettings();
+  else if(state.tab==="queue") renderQueue();
   else if(state.tab==="addons") renderAddons();
   else { render(); loadJobs(); }
 }
@@ -253,6 +254,7 @@ function render(){
           <a href="#" class="mut" onclick="setSource('${esc(x.name)}','${esc(x.source||"")}','${esc(x.ref||"")}');return false">✎</a></td>
         <td><span class="pill ${st[1]}">${esc(st[0])}</span>${x.error?`<div class="bad small">${esc(x.error.slice(0,140))}</div>`:""}</td>
         <td class="v">${c.version?(c.page?`<a href="${esc(c.page)}" target="_blank" rel="noopener">${esc(c.version)}</a>`:esc(c.version)):""}
+          ${hasNews(x)?`<div><a href="#" class="small" onclick="showNews(${i});return false">what's new</a></div>`:""}
           ${c.channel&&c.channel!=="release"?`<span class="pill warn">${esc(c.channel)}</span>`:""}
           ${x.replacement?`<div class="small">official: ${esc(x.replacement.filename)}${x.replacement.version!==c.version?" ("+esc(x.replacement.version)+")":""}</div>`:""}
           ${c.compat==="unknown"&&c.version?`<div class="mut small">MC support not declared${c.note?": "+esc(c.note):""}</div>`:""}</td>
@@ -318,7 +320,8 @@ async function loadJobs(){
       <td class="small">${m?[m.server_jar?esc(m.server_jar.from)+" → "+esc(m.server_jar.to):"",...m.plugins.map(x=>esc(x.name)+" "+esc(x.from)+" → "+esc(x.to)),...(m.added||[]).map(x=>"added "+esc(x.name)+" "+esc(x.version)),...(m.removed||[]).map(x=>"removed "+esc(x.name))].filter(Boolean).join("<br>"):(jb.result&&jb.result.error?`<span class="bad">${esc(jb.result.error)}</span>`:"")}</td>
       <td style="white-space:nowrap"><button onclick="showJob(${jb.id})">Log</button>
         ${m&&!m.undone?`<button onclick="rollback(${jb.id},${m.mc_from!==m.mc_to})">Roll back</button>`:""}
-        ${m&&m.backup?`<button class="danger" onclick="restore('${esc(m.backup.backup_id)}','${esc(m.backup.file)}')">Restore backup</button>`:""}</td></tr>`;}).join("")}</table>`
+        ${m&&m.backup?`<button class="danger" onclick="restore('${esc(m.backup.backup_id)}','${esc(m.backup.file)}')">Restore backup</button>`:""}
+        ${RETRYABLE.includes(jb.status)?`<button onclick="retryJob(${jb.id})">Run again</button>`:""}</td></tr>`;}).join("")}</table>`
     : `<div class="mut">No jobs yet.</div>`);
 }
 async function run(promise){ try{ const r = await promise; if(r.job) showJob(r.job); else if(r.note) alert(r.note); return r; }catch(e){ alert(e.message); } }
@@ -472,11 +475,13 @@ async function loadInstalled(){
       <td style="text-align:right"><button class="danger" onclick="openRemove(${i})">Remove…</button></td></tr>`).join("")}
     </tbody></table></div>
     <div class="mut small" style="margin-top:6px">Remove moves the jar out of plugins/ into Craftsmith's data folder, so you can put it back. Its settings folder stays. A server unloads it at its next restart.</div>`;
-  const removed = srvs.filter(s=>s.disabled.length);
+  const removed = srvs.filter(s=>(s.removed||[]).length);
+  state.addons.removed = Object.fromEntries(removed.map(s=>[s.id, s.removed]));
   $("#aremoved").innerHTML = removed.length ? `<div class="card"><h2>Removed add-ons</h2>
-    ${removed.map(s=>s.disabled.map(f=>`<div class="row" style="padding:4px 0"><span class="v" style="flex:1">${esc(f)}${many?` <span class="mut small">· ${esc(s.name)}</span>`:""}</span>
-      <button onclick="enableOn('${s.id}','${esc(f)}')">Put back</button><button class="danger" onclick="purgeAddon('${s.id}','${esc(f)}')">Delete</button></div>`).join("")).join("")}
-    <div class="mut small">Put back takes effect at the next restart. Delete removes the jar for good.</div></div>` : "";
+    ${removed.map(s=>s.removed.map((x,k)=>`<div class="row" style="padding:4px 0"><span style="flex:1"><b>${esc(x.name)}</b> <span class="v small">${esc(x.version||"")}</span>
+        <span class="mut small">· ${esc(x.file)}${many?` · ${esc(s.name)}`:""}${x.folder?` · settings folder plugins/${esc(x.folder)} (${fmtBytes(x.folder_bytes)})`:""}</span></span>
+      <button onclick="enableOn('${s.id}','${esc(x.file)}')">Put back</button><button class="danger" onclick="openPurge('${s.id}',${k})">Delete…</button></div>`).join("")).join("")}
+    <div class="mut small">Put back takes effect at the next restart. Delete removes the jar for good, and can archive or delete its settings folder too.</div></div>` : "";
 }
 function compatPill(r, p){
   const j = p.jar||{}, proxy = isProxy(p);
@@ -554,6 +559,8 @@ async function openInstall(gi, ri){
   $("#dlgBody").innerHTML = head + `<div class="mut small">From ${esc(store)}</div>
     <div class="row" style="margin-top:12px"><label>Version <select id="iver" onchange="installRows()">${vs.map((o,k)=>
       `<option value="${k}" ${k===pick?"selected":""}>${esc(verLabel(o,mainSrv,isProxy(mainSrv)))}</option>`).join("")}</select></label></div>
+    <div id="inews" class="small" style="margin-top:8px"></div>
+    <div id="ideps" style="margin-top:8px"></div>
     <h3>Servers</h3><div id="irows"></div>
     <div style="margin-top:10px"><label><input type="checkbox" id="irestart" checked> Restart the running servers now so it loads (players are disconnected)</label></div>
     <div><label><input type="checkbox" id="ibackup"> Crafty backup first</label></div>
@@ -566,6 +573,13 @@ async function openInstall(gi, ri){
 function installRows(){
   const {vs, per, on} = state.install, o = vs[+$("#iver").value];
   let any = false;
+  $("#inews").innerHTML = o.changelog ? `<details><summary>What's in ${esc(o.version)}</summary><pre class="log" style="max-height:200px">${esc(o.changelog)}</pre></details>` : "";
+  const deps = o.requires||[];
+  const keepDeps = $("#iwdeps") ? $("#iwdeps").checked : true;
+  $("#ideps").innerHTML = deps.length ? `<div><b class="small">Needs:</b> ${deps.map(d=>{
+      const missing = (state.addons.inst||[]).filter(s=>per.some(x=>x.id===s.id) && !s.plugins.some(p=>normName(p.name)===normName(d.title||d.ref)));
+      return `${esc(d.title||d.ref)} <span class="mut small">(${missing.length?"missing on "+esc(missing.map(s=>s.name).join(", ")):"installed"})</span>`;}).join(", ")}</div>
+    <label><input type="checkbox" id="iwdeps" ${keepDeps?"checked":""}> Also install the plugins it needs where they're missing</label>` : "";
   $("#irows").innerHTML = per.map(x=>{
     let why = "";
     if(on[x.id]) why = "already installed ("+on[x.id]+")";
@@ -584,9 +598,10 @@ async function doInstall(toQueue){
   const {r, vs} = state.install, o = vs[+$("#iver").value];
   const ids = [...document.querySelectorAll(".isrv:checked")].map(c=>c.value);
   if(!ids.length) return alert("Tick at least one server.");
-  const body = {source:r.source, ref:r.ref, key:o.key, restart:$("#irestart").checked, backup:$("#ibackup").checked};
+  const withDeps = $("#iwdeps") ? $("#iwdeps").checked : true;
+  const body = {source:r.source, ref:r.ref, key:o.key, restart:$("#irestart").checked, backup:$("#ibackup").checked, with_deps:withDeps};
   if(toQueue){
-    const req = {installs:[{source:r.source, ref:r.ref, key:o.key, title:r.title, version:o.version}], restart:body.restart, backup:body.backup};
+    const req = {installs:[{source:r.source, ref:r.ref, key:o.key, title:r.title, version:o.version, with_deps:withDeps}], restart:body.restart, backup:body.backup};
     const out = [];
     for(const id of ids){
       try{ await api("/api/queue/add", {server:id, kind:"install", request:req, summary:[`Install ${r.title} ${o.version}`]}); out.push({id, msg:"added to the queue"}); }
@@ -653,9 +668,25 @@ async function enableOn(sid, f){
   try{ const r = await api(`/api/servers/${sid}/enable`, {file:f}); if(r.note) alert(r.note); }catch(e){ return alert(e.message); }
   loadInstalled();
 }
-async function purgeAddon(sid, f){
-  if(!confirm(`Delete ${f} from ${srvName(sid)} for good? This can't be undone.`)) return;
-  try{ await api(`/api/servers/${sid}/purge`, {file:f}); }catch(e){ return alert(e.message); }
+function openPurge(sid, k){
+  const x = state.addons.removed[sid][k];
+  state.purge = {sid, x};
+  $("#dlgBody").innerHTML = `<h2 style="margin-top:0">Delete ${esc(x.name)}</h2>
+    <div>${esc(x.file)} is deleted from ${esc(srvName(sid))} for good.</div>
+    ${x.folder?`<h3>Its settings folder: plugins/${esc(x.folder)} (${fmtBytes(x.folder_bytes)})</h3>
+      <div><label><input type="radio" name="pf" value="keep" checked> Keep it (for if you install ${esc(x.name)} again)</label></div>
+      <div><label><input type="radio" name="pf" value="archive"> Archive it into Craftsmith's data folder as a zip, then delete it</label></div>
+      <div><label><input type="radio" name="pf" value="delete"> Delete it</label></div>
+      <div class="mut small" style="margin-top:6px">A running server has to have restarted since the add-on was removed before its folder can go.</div>`
+      :`<div class="mut small" style="margin-top:6px">It has no settings folder.</div>`}
+    <div class="row" style="margin-top:12px"><button class="danger" onclick="doPurge()">Delete</button></div>`;
+  $("#dlg").showModal();
+}
+async function doPurge(){
+  const {sid, x} = state.purge, f = document.querySelector('input[name=pf]:checked');
+  let r;
+  try{ r = await api(`/api/servers/${sid}/purge`, {file:x.file, folder:f?f.value:"keep"}); }catch(e){ return alert(e.message); }
+  $("#dlgBody").innerHTML = `<h2 style="margin-top:0">Deleted ${esc(x.name)}</h2><div>${esc(r.note||"The jar is gone.")}</div>`;
   loadInstalled();
 }
 
@@ -667,7 +698,7 @@ async function loadQueue(){
 }
 const KIND_LABEL = {apply:"Update", install:"Install", remove:"Remove"};
 function renderQueue(){
-  const {items, jobs} = state.queue;
+  const {items, jobs} = state.queue, sch = state.queue.schedule||{time:"04:00", window_minutes:120}, pend = state.queue.pending||{};
   const groups = [];
   items.forEach(it=>{ let g = groups.find(g=>g.id===it.server_id); if(!g){ g={id:it.server_id, name:it.server_name, items:[]}; groups.push(g); } g.items.push(it); });
   const running = jobs.filter(active).sort((a,b)=>a.id-b.id), recent = jobs.filter(j=>!active(j)).slice(0,25);
@@ -700,6 +731,21 @@ function renderQueue(){
     :`<div class="empty">The queue is empty. Use <b>Add to queue</b> on the Updates & versions or Add-ons tab.</div>`}
   </div>
 
+  <div class="card"><h2>Run later</h2>
+    <div class="row">
+      <label><input type="checkbox" id="schOn" ${sch.enabled?"checked":""}> Run the queue every day at</label>
+      <input type="time" id="schTime" value="${esc(sch.time)}">
+      <label><input type="checkbox" id="schEmpty" ${sch.when_empty?"checked":""}> only when nobody is online, waiting up to</label>
+      <input type="number" id="schWin" min="5" max="1440" value="${sch.window_minutes}" style="width:80px"> minutes
+      <button onclick="saveSchedule()">Save</button></div>
+    <div class="mut small" style="margin-top:4px">${sch.enabled&&state.queue.next_run?`Next run: ${esc(new Date(state.queue.next_run*1000).toLocaleString())}. `:""}A server with players still online at the end of the window keeps its changes queued for the next day.</div>
+    <div class="row" style="margin-top:10px">
+      <button onclick="queueWhenEmpty()" ${items.length?"":"disabled"}>Run each server as soon as it's empty</button>
+      ${Object.keys(pend).length?`<a href="#" class="small" onclick="queueWhenEmpty(null,true);return false">stop waiting</a>`:""}</div>
+    ${Object.keys(pend).length?`<div class="small" style="margin-top:6px">Waiting: ${Object.entries(pend).map(([sid,pd])=>`${esc(srvName(sid))} <span class="mut">(${pd.when_empty?"until it's empty":"to start"}${pd.until?", until "+esc(new Date(pd.until*1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"})):""})</span>`).join(", ")}</div>`:""}
+    ${(state.queue.notes||[]).length?`<details style="margin-top:6px"><summary class="small">Recent automatic runs</summary>${state.queue.notes.map(n=>`<div class="small"><span class="mut">${esc(new Date(n.time*1000).toLocaleString())}</span> ${esc(n.text)}</div>`).join("")}</details>`:""}
+  </div>
+
   <div class="card"><h2>Running and waiting <span class="mut small">${running.length}</span></h2>
     ${running.length?`<table>${running.map(j=>`<tr><td>${esc(j.server_name)}</td><td>${esc(j.kind)}</td>
       <td style="min-width:220px">${bar(j)}</td>
@@ -710,14 +756,29 @@ function renderQueue(){
 
   <div class="card"><h2>Recent jobs</h2>
     ${recent.length?`<table>${recent.map(j=>{
-      const cls = j.status==="done"?"ok":j.status==="done_with_errors"?"warn":j.status==="cancelled"?"":"bad";
+      const cls = j.status==="done"?"ok":j.status==="done_with_errors"||j.status==="interrupted"?"warn":j.status==="cancelled"?"":"bad";
       return `<tr><td class="small mut">${new Date(j.created*1000).toLocaleString()}</td><td>${esc(j.server_name)}</td><td>${esc(j.kind)}</td>
         <td><span class="pill ${cls}">${esc(j.status.replaceAll("_"," "))}</span>${j.result&&j.result.error?`<div class="bad small">${esc(j.result.error.slice(0,160))}</div>`:""}</td>
-        <td style="text-align:right"><button onclick="showJob(${j.id})">Log</button></td></tr>`;}).join("")}</table>`
+        <td style="text-align:right;white-space:nowrap">${RETRYABLE.includes(j.status)?`<button onclick="retryJob(${j.id})">Run again</button>`:""}<button onclick="showJob(${j.id})">Log</button></td></tr>`;}).join("")}</table>`
       :`<div class="mut">No jobs yet.</div>`}
   </div>`;
   clearTimeout(state.qpoll);
   state.qpoll = setTimeout(()=>{ if(state.tab==="queue") loadQueue(); }, running.length?2500:15000);
+}
+const RETRYABLE = ["interrupted", "failed", "failed_start", "cancelled"];
+async function retryJob(id){
+  if(!confirm("Run this job again with the same changes?")) return;
+  try{ const r = await api(`/api/jobs/${id}/retry`, {}); showJob(r.job); }catch(e){ alert(e.message); }
+  loadQueue();
+}
+async function saveSchedule(){
+  try{ await api("/api/settings", {schedule:{enabled:$("#schOn").checked, time:$("#schTime").value,
+    when_empty:$("#schEmpty").checked, window_minutes:+$("#schWin").value}}); }catch(e){ return alert(e.message); }
+  loadQueue();
+}
+async function queueWhenEmpty(sid, cancel){
+  try{ await api("/api/queue/when-empty", Object.assign(sid?{server:sid}:{}, cancel?{cancel:true}:{})); }catch(e){ return alert(e.message); }
+  loadQueue();
 }
 async function queueRun(sid){
   const items = state.queue.items.filter(it=>!sid || it.server_id===sid);
@@ -739,6 +800,98 @@ async function cancelJob(id){
   if(!confirm("Cancel this job? It hasn't started, so nothing has changed yet.")) return;
   try{ await api(`/api/jobs/${id}/cancel`, {}); }catch(e){ alert(e.message); }
   loadQueue(); loadServers();
+}
+
+// ---------------------------------------------------------------- shared helpers
+const fmtBytes = b => b>=1073741824 ? (b/1073741824).toFixed(1)+" GB" : b>=1048576 ? (b/1048576).toFixed(1)+" MB" : b>=1024 ? Math.round(b/1024)+" KB" : (b||0)+" B";
+const normName = s => String(s||"").toLowerCase().replace(/[^a-z0-9]/g, "");
+// newer versions than the installed one, newest first, that have release notes
+function newsFor(x){
+  const opts = x.options||[], at = opts.findIndex(o=>o.installed);
+  const newer = at>=0 ? opts.slice(0, at) : (x.candidate ? [x.candidate] : []);
+  return newer.filter(o=>o.changelog);
+}
+const hasNews = x => x.status==="update" && newsFor(x).length>0;
+function showNews(i){
+  const x = state.plan.plugins[i], news = newsFor(x);
+  $("#dlgBody").innerHTML = `<h2 style="margin-top:0">What's new in ${esc(x.name)}</h2><div class="mut small">Installed: ${esc(x.version)}</div>
+    ${news.map(o=>`<h3>${esc(o.version)} <span class="small">${esc(String(o.date||"").slice(0,10))}</span>
+      ${o.page?`<a class="small" href="${esc(o.page)}" target="_blank" rel="noopener">page ↗</a>`:""}</h3><pre class="log" style="max-height:260px">${esc(o.changelog)}</pre>`).join("")}`;
+  $("#dlg").showModal();
+}
+
+// ---------------------------------------------------------------- Settings tab
+async function renderSettings(){
+  $("#detail").innerHTML = `<div class="card empty">Loading settings…</div>`;
+  let r, st;
+  try{ [r, st] = await Promise.all([api("/api/settings"), api("/api/storage")]); }
+  catch(e){ $("#detail").innerHTML = `<div class="card bad">${esc(e.message)}</div>`; return; }
+  if(state.tab!=="settings") return;
+  const s = r.settings;
+  const area = (k, label, note) => {
+    const a = st[k]||{bytes:0, servers:[]};
+    return `<tr><td><b>${label}</b><div class="mut small">${note}</div></td><td class="v">${fmtBytes(a.bytes)}</td>
+      <td class="small">${a.servers.map(x=>`${esc(x.name)}: ${fmtBytes(x.bytes)}${k==="rollback"?` (${x.count})`:""}`).join("<br>")}</td><td style="text-align:right;white-space:nowrap">${
+        k==="rollback"?`<button onclick="cleanArea('rollback')">Keep only the newest…</button>`
+        :k==="archive"&&a.bytes?`<button class="danger" onclick="cleanArea('archive')">Delete archives</button>`
+        :k==="staging"&&a.bytes?`<button onclick="cleanArea('staging')">Clean up</button>`
+        :k==="disabled"&&a.bytes?`<span class="mut small">delete them under Add-ons → Removed add-ons</span>`:""}</td></tr>`;
+  };
+  $("#detail").innerHTML = `
+  <div class="card"><h2>Backups before changes</h2>
+    <div><label><input type="radio" name="bm" value="own" ${s.backup_mode==="own"?"checked":""}> Craftsmith's own Crafty backup config,</label>
+      named <input type="text" id="bname" value="${esc(s.backup_name)}" style="width:140px">, keeping the newest
+      <input type="number" id="bkeep" min="1" max="100" value="${s.backup_keep}" style="width:64px"></div>
+    <div><label><input type="radio" name="bm" value="default" ${s.backup_mode==="default"?"checked":""}> Crafty's default backup config${r.env_backup_name?` (CRAFTY_BACKUP_NAME: ${esc(r.env_backup_name)})`:""}</label></div>
+    <div class="mut small" style="margin-top:4px">With its own config, Craftsmith's backups only replace each other, so they never push out your scheduled backups.
+      Create it once per server in Crafty, signed in as an admin: the server's <b>Backups</b> tab → <b>Create</b>, named as above, compressed, without "shutdown".
+      (Craftsmith can't create it itself: Crafty gives a config made with a non-admin API key no backup folder, and puts its zips inside its own container.)
+      Craftsmith keeps its "max backups" at the number above. A server without it uses Crafty's default backup.</div>
+    ${s.backup_mode==="own"&&(r.own_backups||[]).length?`<table style="margin-top:8px">${r.own_backups.map(b=>`<tr><td>${esc(b.name)}</td><td>${b.ok
+      ?`<span class="pill ok">ready</span> <span class="mut small">keeps ${esc(b.keeps)}</span>`
+      :`<span class="pill warn">uses the default backup</span> <span class="mut small">${esc(b.problem||"")}</span>`}</td></tr>`).join("")}</table>`:""}
+  </div>
+  <div class="card"><h2>Warn players before a restart</h2>
+    <div class="row">Count down for <input type="number" id="wsec" min="0" max="900" value="${s.warn_seconds}" style="width:80px"> seconds <span class="mut small">(0 = off; only when someone is online; stops early if everyone leaves)</span></div>
+    <div class="row" style="margin-top:6px">Message <input type="text" id="wmsg" value="${esc(s.warn_message)}" style="flex:1"> <span class="mut small">{time} becomes "1 minute", "30 seconds"…</span></div>
+    <div class="row" style="margin-top:6px">Proxy broadcast command <input type="text" id="wproxy" value="${esc(s.warn_proxy_command)}" placeholder="e.g. alert {msg}" style="width:220px">
+      <span class="mut small">Velocity has none built in. Empty: the countdown goes to the backend servers that have players.</span></div>
+  </div>
+  <div class="card"><h2>Notifications</h2>
+    <label><input type="checkbox" id="notify" ${s.notify_jobs?"checked":""} ${r.discord?"":"disabled"}> Post each job's result to Discord (changes made, failures, new log errors)</label>
+    ${r.discord?"":`<div class="warn small" style="margin-top:4px">DISCORD_WEBHOOK_URL isn't set, so nothing is posted. Add it to Craftsmith's environment and restart it.</div>`}
+  </div>
+  <div class="card"><h2>Rollback copies</h2>
+    <div class="row">Keep the newest <input type="number" id="krb" min="1" max="100" value="${s.keep_rollbacks}" style="width:64px"> rollback copies per server</div>
+    <div class="row" style="margin-top:6px">Save a plugin's settings folder with the rollback when it's at most <input type="number" id="cmb" min="0" max="2048" value="${s.config_snapshot_mb}" style="width:80px"> MB <span class="mut small">(0 = never)</span></div>
+    <div class="mut small" style="margin-top:4px">Roll back then puts the settings back too, which matters when a newer version rewrote its config.</div>
+  </div>
+  <div class="row" style="justify-content:flex-end;margin-bottom:14px"><span id="saved" class="ok small"></span><button class="pri" onclick="saveSettings()">Save settings</button></div>
+  <div class="card"><h2>Storage <span class="mut small">Craftsmith's data folder</span></h2>
+    <table>${area("rollback","Rollback copies","old jars and settings folders, for Roll back")}
+      ${area("disabled","Removed add-ons","jars you can put back")}
+      ${area("archive","Archived settings folders","from deleting a removed add-on")}
+      ${area("staging","Leftover downloads","from interrupted jobs")}</table>
+  </div>`;
+}
+async function saveSettings(){
+  const bm = document.querySelector('input[name=bm]:checked');
+  try{
+    await api("/api/settings", {backup_mode:bm?bm.value:"own", backup_name:$("#bname").value, backup_keep:+$("#bkeep").value,
+      warn_seconds:+$("#wsec").value, warn_message:$("#wmsg").value, warn_proxy_command:$("#wproxy").value,
+      notify_jobs:$("#notify").checked, keep_rollbacks:+$("#krb").value, config_snapshot_mb:+$("#cmb").value});
+  }catch(e){ return alert(e.message); }
+  $("#saved").textContent = "Saved"; setTimeout(()=>{ if($("#saved")) $("#saved").textContent=""; }, 3000);
+}
+async function cleanArea(area){
+  let body = {area};
+  if(area==="rollback"){
+    const k = prompt("Keep how many of the newest rollback copies per server? (0 deletes them all; Roll back then can't undo those jobs)", "2");
+    if(k===null) return;
+    body.keep = +k;
+  } else if(!confirm(area==="archive"?"Delete every archived settings folder?":"Delete the leftover downloads?")) return;
+  try{ const r = await api("/api/storage/clean", body); alert(`Freed ${fmtBytes(r.freed)}.`); }catch(e){ return alert(e.message); }
+  renderSettings();
 }
 async function rollback(job, mcChanged){
   let force=false;

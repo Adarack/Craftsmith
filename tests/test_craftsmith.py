@@ -1,0 +1,295 @@
+"""Offline tests: no network, no Crafty. Run with  python3 -m unittest discover -s tests
+
+A fake server folder with tiny plugin jars stands in for a real one; Crafty calls and the plugin
+sources are replaced with stand-ins that serve local jars."""
+import datetime, json, os, shutil, sys, tempfile, unittest, zipfile
+
+TMP = tempfile.mkdtemp(prefix="craftsmith-test-")
+os.environ["DATA_DIR"] = os.path.join(TMP, "data")
+os.makedirs(os.environ["DATA_DIR"], exist_ok=True)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
+
+import addons, crafty, housekeeping, jobs, net, planner, server, settings, sources, store  # noqa: E402
+
+SID = "11111111-2222-3333-4444-555555555555"
+
+
+def make_jar(path, name, version, depend=()):
+    with zipfile.ZipFile(path, "w") as z:
+        yml = f"name: {name}\nversion: {version}\nmain: x.{name}\napi-version: '1.21'\n"
+        if depend:
+            yml += "depend: [" + ", ".join(depend) + "]\n"
+        z.writestr("plugin.yml", yml)
+
+
+class FakeWorld:
+    """A server folder plus the 'remote' jars the fake sources hand out."""
+
+    def __init__(self):
+        self.root = tempfile.mkdtemp(dir=TMP)
+        self.sdir = os.path.join(self.root, "server")
+        self.remote = os.path.join(self.root, "remote")
+        os.makedirs(os.path.join(self.sdir, "plugins"))
+        os.makedirs(os.path.join(self.sdir, "logs"))
+        os.makedirs(self.remote)
+        with zipfile.ZipFile(os.path.join(self.sdir, "server.jar"), "w") as z:
+            z.writestr("org/bukkit/craftbukkit/Main.class", b"")
+        make_jar(os.path.join(self.sdir, "plugins", "A-1.0.jar"), "A", "1.0")
+        make_jar(os.path.join(self.sdir, "plugins", "B.jar"), "B", "1.0", ["A"])
+        make_jar(os.path.join(self.sdir, "plugins", "C.jar"), "C", "1.0")
+        os.makedirs(os.path.join(self.sdir, "plugins", "A"))
+        self.write_conf("v: 1")
+        # what the stores offer: A 2.0 (an update), D 1.0 (needs E), E 1.0
+        self.offers = {
+            ("modrinth", "a"): [self.offer("A", "2.0", "A-2.0.jar", "a2"), self.offer("A", "1.0", "A-1.0.jar", "a1")],
+            ("modrinth", "d"): [self.offer("D", "1.0", "D-1.0.jar", "d1", ["E"], [{"source": "modrinth", "ref": "e", "title": "E"}])],
+            ("modrinth", "e"): [self.offer("E", "1.0", "E-1.0.jar", "e1")],
+        }
+        self.server = {"server_id": SID, "server_name": "Test", "path": self.sdir, "executable": "server.jar",
+                       "type": "minecraft-java"}
+
+    def offer(self, name, version, fname, key, depend=(), requires=()):
+        path = os.path.join(self.remote, fname)
+        make_jar(path, name, version, depend)
+        return {"version": version, "url": "file://" + path, "filename": fname, "hashes": {}, "key": key,
+                "channel": "release", "mc_ok": None, "requires": list(requires)}
+
+    def write_conf(self, text):
+        with open(os.path.join(self.sdir, "plugins", "A", "config.yml"), "w") as f:
+            f.write(text)
+
+    def conf(self):
+        with open(os.path.join(self.sdir, "plugins", "A", "config.yml")) as f:
+            return f.read()
+
+    def jars(self):
+        return sorted(f for f in os.listdir(os.path.join(self.sdir, "plugins")) if f.endswith(".jar"))
+
+
+class WithWorld(unittest.TestCase):
+    def setUp(self):
+        self.w = w = FakeWorld()
+        self.saved = {}
+
+        def patch(mod, name, val):
+            self.saved[(mod, name)] = getattr(mod, name)
+            setattr(mod, name, val)
+
+        patch(planner, "server_dir", lambda s: w.sdir)
+        patch(planner, "list_servers", lambda: [w.server])
+        patch(crafty, "is_running", lambda sid: False)
+        patch(crafty, "players", lambda sid: 0)
+        patch(crafty, "stop", lambda *a, **k: False)
+        patch(crafty, "server", lambda sid: w.server)
+        for n in ("start", "run_backup", "command"):
+            patch(crafty, n, lambda *a, **k: (_ for _ in ()).throw(AssertionError("Crafty must not be called")))
+        patch(sources, "modrinth_identify", lambda sha1s: {})
+        patch(sources, "versions", lambda src, ref, kind, mc, cur=None, n=5: [dict(o) for o in w.offers.get((src, ref), [])])
+        patch(sources, "latest", lambda src, ref, kind, mc, cur=None: (w.offers.get((src, ref)) or [None])[0])
+
+        def download(url, dest, hashes=None, headers=None, timeout=300):
+            shutil.copyfile(url[len("file://"):], dest)
+        patch(net, "download", download)
+        store.set_link("A", "modrinth", "a")
+
+    def tearDown(self):
+        for (mod, name), val in self.saved.items():
+            setattr(mod, name, val)
+        store.set_link("A", "", "")
+        for n in ("D", "E"):
+            store.set_link(n, "", "")
+
+    def apply(self, req, jid):
+        logs = []
+        res = jobs._apply(jid, self.w.server, dict({"backup": False}, **req), logs.append)
+        return res, logs
+
+
+class TestBatch(WithWorld):
+    def test_update_install_with_deps_and_remove_in_one_job_then_rollback(self):
+        w = self.w
+        res, logs = self.apply({"plugins": ["A-1.0.jar"], "removes": ["C.jar"],
+                                "installs": [{"source": "modrinth", "ref": "d", "key": "d1", "with_deps": True}]}, 101)
+        self.assertEqual(res["_status"], "done", logs)
+        self.assertEqual(w.jars(), ["A-2.0.jar", "B.jar", "D-1.0.jar", "E-1.0.jar"])
+        self.assertTrue(any("needs E" in l for l in logs), logs)
+        m = res["manifest"]
+        self.assertEqual([c["dir"] for c in m["configs"]], ["A"])
+        self.assertEqual(sorted(a["name"] for a in m["added"]), ["D", "E"])
+        self.assertEqual([r["name"] for r in m["removed"]], ["C"])
+        self.assertIn("C.jar", os.listdir(planner.disabled_dir(SID)))
+        self.assertEqual(store.links().get("d"), ("modrinth", "d"))
+
+        w.write_conf("v: 2 (rewritten by A 2.0)")
+        logs = []
+        jobs._rollback(102, w.server, {"job": 101}, logs.append)
+        self.assertEqual(w.jars(), ["A-1.0.jar", "B.jar", "C.jar"], logs)
+        self.assertEqual(w.conf(), "v: 1")
+        self.assertNotIn("C.jar", os.listdir(planner.disabled_dir(SID)))
+
+    def test_refuses_removing_a_plugin_another_needs(self):
+        before = self.w.jars()
+        with self.assertRaisesRegex(RuntimeError, "B needs A"):
+            self.apply({"removes": ["A-1.0.jar"]}, 103)
+        self.assertEqual(self.w.jars(), before)
+
+    def test_refuses_a_missing_dependency_without_with_deps(self):
+        with self.assertRaisesRegex(RuntimeError, "needs E"):
+            self.apply({"installs": [{"source": "modrinth", "ref": "d", "key": "d1"}]}, 104)
+        self.assertEqual(self.w.jars(), ["A-1.0.jar", "B.jar", "C.jar"])
+
+    def test_refuses_installing_what_is_installed(self):
+        self.w.offers[("modrinth", "c")] = [self.w.offer("C", "9.0", "C-9.0.jar", "c9")]
+        with self.assertRaisesRegex(RuntimeError, "C is already installed"):
+            self.apply({"installs": [{"source": "modrinth", "ref": "c", "key": "c9"}]}, 105)
+
+    def test_version_pin_downgrade(self):
+        res, logs = self.apply({"pins": {"A-1.0.jar": "a2"}}, 106)
+        self.assertEqual(self.w.jars(), ["A-2.0.jar", "B.jar", "C.jar"], logs)
+
+    def test_no_restart_for_installs_only(self):
+        res, logs = self.apply({"installs": [{"source": "modrinth", "ref": "e", "key": "e1"}], "restart": False}, 107)
+        self.assertEqual(res["_status"], "done")
+        self.assertTrue(any("load" in l for l in logs), logs)
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def time(self):
+        return self.t
+
+    def sleep(self, dt):
+        self.t += dt
+
+
+class TestCountdown(WithWorld):
+    def run_warn(self, players, kind="paper", proxy_cmd=""):
+        sent, logs, clock = [], [], FakeClock()
+        self.saved[(jobs, "time")] = jobs.time
+        jobs.time = clock
+        self.saved[(jobs, "_kind_of")] = jobs._kind_of
+        jobs._kind_of = lambda s: kind if s["server_id"] == SID else "paper"
+        crafty.players = players
+        crafty.command = lambda sid, text: sent.append((sid, text))
+        settings.update({"warn_seconds": 6, "warn_message": "Restarting in {time}", "warn_proxy_command": proxy_cmd})
+        start = clock.t
+        jobs.warn_players(self.w.server, logs.append)
+        return sent, logs, clock.t - start
+
+    def tearDown(self):
+        settings.update({"warn_seconds": 60, "warn_message": "Restarting in {time} for updates", "warn_proxy_command": ""})
+        super().tearDown()
+
+    def test_full_countdown(self):
+        sent, logs, took = self.run_warn(lambda sid: 2)
+        self.assertEqual(sent, [(SID, "say Restarting in 6 seconds"), (SID, "say Restarting in 5 seconds")])
+        self.assertAlmostEqual(took, 6, delta=0.5)
+
+    def test_stops_early_when_everyone_leaves(self):
+        calls = iter([2] + [0] * 50)
+        sent, logs, took = self.run_warn(lambda sid: next(calls))
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(any("Everyone has left" in l for l in logs), logs)
+        self.assertLess(took, 6)
+
+    def test_no_warning_when_empty(self):
+        sent, logs, took = self.run_warn(lambda sid: 0)
+        self.assertEqual((sent, took), ([], 0))
+
+    def test_proxy_warns_backend_servers(self):
+        other = dict(self.w.server, server_id="backend-1", server_name="Lobby")
+        planner.list_servers = lambda: [self.w.server, other]
+        sent, logs, _ = self.run_warn(lambda sid: 3, kind="velocity")
+        self.assertEqual({sid for sid, _ in sent}, {"backend-1"})
+        sent, logs, _ = self.run_warn(lambda sid: 3, kind="velocity", proxy_cmd="alert {msg}")
+        self.assertEqual(sent[0], (SID, "alert Restarting in 6 seconds"))
+
+
+class TestPurge(WithWorld):
+    def test_delete_removed_addon_and_archive_its_folder(self):
+        jobs.disable_plugin(self.w.server, "A-1.0.jar")
+        items = housekeeping.removed(self.w.server)
+        self.assertEqual(items[0]["folder"], "A")
+        r = housekeeping.purge(self.w.server, "A-1.0.jar", "archive")
+        self.assertIn("archived", r["note"])
+        self.assertFalse(os.path.exists(os.path.join(self.w.sdir, "plugins", "A")))
+        self.assertEqual(housekeeping.removed(self.w.server), [])
+        self.assertGreater(housekeeping.usage({})["archive"]["bytes"], 0)
+        housekeeping.clean("archive")
+        self.assertEqual(housekeeping.usage({})["archive"]["bytes"], 0)
+
+
+class TestQueue(unittest.TestCase):
+    def test_merge(self):
+        items = [
+            {"kind": "apply", "request": {"target": "26.1.2", "plugins": ["x.jar", "y.jar"], "replace": [], "pins": {}, "backup": False}},
+            {"kind": "apply", "request": {"plugins": [], "replace": [], "pins": {"x.jar": "k"}, "backup": True}},
+            {"kind": "install", "request": {"installs": [{"source": "modrinth", "ref": "d", "key": "1"}], "restart": False}},
+            {"kind": "install", "request": {"installs": [{"source": "modrinth", "ref": "d", "key": "2"}], "restart": False}},
+            {"kind": "remove", "request": {"files": ["z.jar"], "restart": True}},
+        ]
+        m = server.merge(items)
+        self.assertEqual(m["plugins"], ["y.jar"])
+        self.assertEqual(m["pins"], {"x.jar": "k"})
+        self.assertEqual(m["installs"], [{"source": "modrinth", "ref": "d", "key": "2"}])
+        self.assertEqual(m["removes"], ["z.jar"])
+        self.assertTrue(m["backup"])
+        self.assertTrue(m["restart"])
+        self.assertEqual(m["target"], "26.1.2")
+
+    def test_schedule_window(self):
+        sch = {"enabled": True, "time": "04:00", "window_minutes": 120}
+        d = datetime.datetime(2026, 12, 1, 0, 0)
+        self.assertIsNone(server.schedule_due(sch, d.replace(hour=3, minute=59), None))
+        self.assertIsNotNone(server.schedule_due(sch, d.replace(hour=4, minute=0), None))
+        self.assertIsNotNone(server.schedule_due(sch, d.replace(hour=5, minute=59), "2026-11-30"))
+        self.assertIsNone(server.schedule_due(sch, d.replace(hour=5, minute=0), "2026-12-01"))  # already ran today
+        self.assertIsNone(server.schedule_due(sch, d.replace(hour=6, minute=0), None))  # window over
+        self.assertIsNone(server.schedule_due(dict(sch, enabled=False), d.replace(hour=4, minute=30), None))
+        self.assertEqual(server.next_scheduled(sch, d.replace(hour=5)).day, 2)
+
+
+class TestSettingsAndRecovery(unittest.TestCase):
+    def test_settings_validate(self):
+        with self.assertRaises(ValueError):
+            settings.update({"schedule": {"time": "25:00"}})
+        with self.assertRaises(ValueError):
+            settings.update({"warn_proxy_command": "alert"})
+        s = settings.update({"warn_seconds": 30, "schedule": {"time": "03:30"}})
+        self.assertEqual((s["warn_seconds"], s["schedule"]["time"], s["schedule"]["window_minutes"]), (30, "03:30", 120))
+
+    def test_recover_marks_unfinished_jobs(self):
+        a = store.job_create(SID, "Test", "apply", {})
+        b = store.job_create(SID, "Test", "apply", {})
+        store.job_set(b, status="running")
+        jobs.recover()
+        self.assertEqual(store.job(a)["status"], "interrupted")
+        self.assertEqual(store.job(b)["status"], "interrupted")
+        self.assertIsNone(store.active_job(SID))
+
+
+class TestUrls(unittest.TestCase):
+    def test_parse_url(self):
+        cases = {
+            "https://hangar.papermc.io/ViaVersion/ViaBackwards/versions/5.12.3": ("hangar", "ViaBackwards"),
+            "https://modrinth.com/plugin/DKY9btbd/version/fiHLM6oY": ("modrinth", "DKY9btbd"),
+            "https://www.spigotmc.org/resources/vault.34315/updates": ("spigot", "34315"),
+            "github.com/dmulloy2/ProtocolLib/releases": ("github", "dmulloy2/ProtocolLib"),
+            "https://geysermc.org/download?project=floodgate": ("geyser", "floodgate"),
+            "https://example.com/x": None,
+        }
+        for url, want in cases.items():
+            self.assertEqual(addons.parse_url(url), want, url)
+
+    def test_clip_changelog(self):
+        self.assertEqual(sources.clip("<p>Fixed <b>x</b></p><li>a &amp; b</li>"), "Fixed x\na & b")
+
+
+def tearDownModule():
+    shutil.rmtree(TMP, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

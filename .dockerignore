@@ -4,3 +4,4 @@ __pycache__
 .github
 compose.example.yml
 README.md
+tests

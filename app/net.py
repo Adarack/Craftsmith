@@ -18,7 +18,10 @@ def request(url, method="GET", body=None, headers=None, timeout=30, context=None
     if headers:
         h.update(headers)
     data = None
-    if body is not None:
+    if isinstance(body, (bytes, str)):  # raw text (e.g. a console command)
+        data = body.encode() if isinstance(body, str) else body
+        h["Content-Type"] = "text/plain; charset=utf-8"
+    elif body is not None:
         data = json.dumps(body).encode()
         h["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=h, method=method)

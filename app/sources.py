@@ -9,7 +9,7 @@ versions() lists the newest few versions of a plugin (to install a specific one)
 same dict plus "key" (what identifies it in an apply request), "date" and "mc_ok" (True/False whether
 it declares the target Minecraft version, None when the source doesn't say).
 """
-import re, urllib.parse
+import base64, html, re, urllib.parse
 
 import config, net
 
@@ -21,6 +21,14 @@ SPIGET = "https://api.spiget.org/v2"
 GEYSER = "https://download.geysermc.org/v2/projects"
 
 STABLE_MC = re.compile(r"^\d+(\.\d+)+$")
+
+
+def clip(text, n=3000):
+    """Changelog text: HTML tags dropped, blank runs squeezed, at most n characters."""
+    t = re.sub(r"<br\s*/?>|</p>|</li>", "\n", text or "", flags=re.I)
+    t = html.unescape(re.sub(r"<[^>]+>", "", t))
+    t = re.sub(r"\n{3,}", "\n\n", t.replace("\r", "")).strip()
+    return t if len(t) <= n else t[:n].rstrip() + " …"
 
 
 def split_channel(ref):
@@ -158,7 +166,10 @@ def _modrinth_info(pid, v):
             "hashes": {k: f["hashes"][k] for k in ("sha1", "sha512") if k in f["hashes"]},
             "compat": "declared", "channel": v.get("version_type"),
             "page": f"https://modrinth.com/plugin/{pid}/version/{v['id']}",
-            "game_versions": v.get("game_versions", []), "key": v["id"], "date": v.get("date_published")}
+            "game_versions": v.get("game_versions", []), "key": v["id"], "date": v.get("date_published"),
+            "changelog": clip(v.get("changelog")),
+            "requires": [{"source": "modrinth", "ref": d["project_id"]} for d in v.get("dependencies") or []
+                         if d.get("dependency_type") == "required" and d.get("project_id")]}
 
 
 def modrinth_version_file(vid):
@@ -238,7 +249,11 @@ def _hangar_list(ref, kind, mc=None):
         if not url:
             continue
         fi = dl.get("fileInfo") or {}
-        out.append({"version": v["name"], "url": url, "filename": fi.get("name") or f"{slug}-{v['name']}.jar",
+        deps = (v.get("pluginDependencies") or {}).get(plat) or []
+        out.append({"changelog": clip(v.get("description")),
+                    "requires": [{"source": "hangar", "ref": d["name"], "title": d["name"]} for d in deps
+                                 if d.get("required") and d.get("name") and not d.get("externalUrl")],
+                    "version": v["name"], "url": url, "filename": fi.get("name") or f"{slug}-{v['name']}.jar",
                     "hashes": {"sha256": fi.get("sha256Hash")} if fi.get("sha256Hash") else {},
                     "compat": "declared" if declared else "unknown", "channel": chan,
                     "page": f"https://hangar.papermc.io/{slug}",
@@ -263,7 +278,13 @@ def spigot_latest(rid, kind=None, mc=None):
     f = r.get("file") or {}
     downloadable = f.get("type") == ".jar" and not r.get("premium") and not r.get("external")
     tested = r.get("testedVersions") or []
-    return {"version": latest.get("name") or "?", "url": f"{SPIGET}/resources/{rid}/download" if downloadable else None,
+    notes = ""
+    try:
+        u = net.get_json(f"{SPIGET}/resources/{rid}/updates/latest", TTL) or {}
+        notes = (u.get("title") or "") + "\n\n" + base64.b64decode(u.get("description") or "").decode("utf-8", "replace")
+    except Exception:
+        pass
+    return {"changelog": clip(notes), "version": latest.get("name") or "?", "url": f"{SPIGET}/resources/{rid}/download" if downloadable else None,
             "filename": f"{r.get('name', rid)}.jar", "hashes": {}, "compat": "unknown", "channel": "release",
             "page": f"https://www.spigotmc.org/resources/{rid}/",
             "note": ("tested on " + ", ".join(tested[-4:])) if tested else "",
@@ -292,7 +313,9 @@ def geyser_versions(project, kind, mc=None, current_id=None, n=5):
                     "url": f"{GEYSER}/{project}/versions/{ver}/builds/{b['build']}/downloads/{plat}",
                     "filename": dl.get("name"), "hashes": {"sha256": dl.get("sha256")} if dl.get("sha256") else {},
                     "compat": "unknown", "channel": "release", "page": f"https://geysermc.org/download?project={project}",
-                    "key": f"b{b['build']}", "date": b.get("time"), "mc_ok": None})
+                    "key": f"b{b['build']}", "date": b.get("time"), "mc_ok": None,
+                    "changelog": "\n".join("• " + (c.get("summary") or c.get("message") or "").strip().splitlines()[0]
+                                           for c in b.get("changes") or [] if (c.get("summary") or c.get("message")))})
         if len(out) >= n:
             break
     return out
@@ -330,7 +353,8 @@ def _github_list(ref):
             out.append({"version": ver, "url": a["browser_download_url"], "filename": a["name"],
                         "hashes": {"sha256": dig.split(":", 1)[1]} if dig.startswith("sha256:") else {},
                         "compat": "unknown", "channel": "beta" if r.get("prerelease") else "release",
-                        "page": r.get("html_url"), "key": ver, "date": r.get("published_at"), "mc_ok": None})
+                        "page": r.get("html_url"), "key": ver, "date": r.get("published_at"), "mc_ok": None,
+                        "changelog": clip(r.get("body"))})
     return out
 
 
