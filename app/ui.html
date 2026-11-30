@@ -51,6 +51,14 @@ dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);co
 dialog::backdrop{background:#0007}
 .small{font-size:12px}
 .empty{padding:30px;text-align:center;color:var(--mut)}
+nav.tabs{display:flex;gap:2px;padding:0 20px;border-bottom:1px solid var(--line);background:var(--card)}
+nav.tabs button{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;padding:10px 14px;color:var(--mut)}
+nav.tabs button:hover{color:var(--fg);border-color:transparent;border-bottom-color:var(--line)}
+nav.tabs button.on{color:var(--fg);border-bottom-color:var(--acc);font-weight:600}
+.ares{display:flex;gap:12px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--line)}
+.ares:last-child{border-bottom:0}
+.ares .ic{width:40px;height:40px;border-radius:8px;flex:none;background:var(--chip);object-fit:cover}
+.ares .desc{overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
 .applybar{position:sticky;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:10px 0 2px;margin-top:10px}
 label{cursor:pointer}
 .bar{height:8px;background:var(--chip);border-radius:99px;overflow:hidden;margin:4px 0}
@@ -68,6 +76,7 @@ select.vsel.picked{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
     <option value="auto">Auto</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
   <button id="checkBtn" onclick="checkNow()">Check now</button>
 </header>
+<nav class="tabs" id="tabs"></nav>
 <main>
   <aside>
     <div id="servers"></div>
@@ -99,7 +108,22 @@ async function api(path, body){
   if(!r.ok) throw new Error(j.error||r.statusText);
   return j;
 }
-let state = {servers:[], sel:null, plan:null, target:null};
+let state = {servers:[], sel:null, plan:null, target:null,
+  addons:{q:"", source:"all", res:null, loading:false, error:null, sid:null}};
+const TABS = {updates:"Updates & versions", addons:"Add-ons"};
+state.tab = TABS[location.hash.slice(1)] ? location.hash.slice(1) : "updates";
+function drawTabs(){
+  $("#tabs").innerHTML = Object.entries(TABS).map(([k,v])=>`<button class="${state.tab===k?"on":""}" onclick="setTab('${k}')">${v}</button>`).join("");
+}
+function setTab(t){
+  state.tab = t; history.replaceState(null, "", "#"+t); drawTabs();
+  if(state.plan) renderView();
+}
+window.addEventListener("hashchange", ()=>{ const t=location.hash.slice(1); if(TABS[t] && t!==state.tab) setTab(t); });
+function renderView(){
+  if(state.tab==="addons") renderAddons();
+  else { render(); loadJobs(); }
+}
 const active = j => j && ["queued","running"].includes(j.status);
 function bar(j){
   const pct = Math.round(j.progress||0);
@@ -165,8 +189,7 @@ async function select(id, refresh){
   try{
     const q = new URLSearchParams(); if(state.target) q.set("target",state.target); if(refresh) q.set("refresh","1");
     state.plan = await api(`/api/servers/${id}?${q}`);
-    render();
-    loadJobs();
+    renderView();
     loadServers();  // loading a plan updates this server's row in the list
   }catch(e){ $("#detail").innerHTML = `<div class="card bad">${esc(e.message)}</div>`; }
 }
@@ -282,7 +305,7 @@ async function loadJobs(){
     const cls = jb.status==="done"?"ok":jb.status==="done_with_errors"?"warn":["running","queued"].includes(jb.status)?"acc":"bad";
     return `<tr><td class="small mut">${new Date(jb.created*1000).toLocaleString()}</td><td>${esc(jb.kind)}</td>
       <td style="min-width:150px">${active(jb)?bar(jb):`<span class="pill ${cls}">${esc(jb.status.replaceAll("_"," "))}</span>`}</td>
-      <td class="small">${m?[m.server_jar?esc(m.server_jar.from)+" → "+esc(m.server_jar.to):"",...m.plugins.map(x=>esc(x.name)+" "+esc(x.from)+" → "+esc(x.to))].filter(Boolean).join("<br>"):(jb.result&&jb.result.error?`<span class="bad">${esc(jb.result.error)}</span>`:"")}</td>
+      <td class="small">${m?[m.server_jar?esc(m.server_jar.from)+" → "+esc(m.server_jar.to):"",...m.plugins.map(x=>esc(x.name)+" "+esc(x.from)+" → "+esc(x.to)),...(m.added||[]).map(x=>"added "+esc(x.name)+" "+esc(x.version))].filter(Boolean).join("<br>"):(jb.result&&jb.result.error?`<span class="bad">${esc(jb.result.error)}</span>`:"")}</td>
       <td style="white-space:nowrap"><button onclick="showJob(${jb.id})">Log</button>
         ${m&&!m.undone?`<button onclick="rollback(${jb.id},${m.mc_from!==m.mc_to})">Roll back</button>`:""}
         ${m&&m.backup?`<button class="danger" onclick="restore('${esc(m.backup.backup_id)}','${esc(m.backup.file)}')">Restore backup</button>`:""}</td></tr>`;}).join("")}</table>`
@@ -336,6 +359,144 @@ function verPicker(x, i, p, proxy){
       <option value="">Keep</option>
       ${opts.map(o=>`<option value="${esc(o.key)}" ${o.installed?"disabled":""}>${esc(verLabel(o,p,proxy))}</option>`).join("")}
     </select>`;
+}
+
+// ---------------------------------------------------------------- Add-ons tab
+const STORE_NAMES = {modrinth:"Modrinth", hangar:"Hangar", spigot:"SpigotMC", github:"GitHub", geyser:"GeyserMC", luckperms:"luckperms.net"};
+const fmtN = n => n==null ? "" : n>=1e6 ? (n/1e6).toFixed(1).replace(/\.0$/,"")+"M" : n>=1e3 ? (n/1e3).toFixed(1).replace(/\.0$/,"")+"k" : String(n);
+const isProxy = p => ["velocity","waterfall","bungeecord"].includes(p.kind);
+function renderAddons(){
+  const p = state.plan, a = state.addons;
+  if(p.error){ $("#detail").innerHTML = `<div class="card bad">${esc(p.error)}</div>`; return; }
+  const j = p.jar||{}, proxy = isProxy(p);
+  const what = proxy ? `${j.project||"proxy"} ${j.version||""}` : `${j.project||""} ${j.mc||""}`;
+  $("#detail").innerHTML = `
+  <div class="card">
+    <div class="row"><h2 style="margin:0;flex:1"><span class="dot ${p.running?"on":p.running===false?"off":""}"></span>${esc(p.name)}</h2>
+      ${p.job?`<span class="pill warn">${esc(p.job.kind)} ${Math.round(p.job.progress||0)}%</span>`:""}
+      <button onclick="power('restart')" ${p.running?"":"disabled"}>Restart</button>
+      <button onclick="select('${p.id}',true)">Refresh</button></div>
+    <div class="mut small">${esc(what)} · ${p.plugins.length} add-on${p.plugins.length===1?"":"s"} installed</div>
+  </div>
+
+  <div class="card">
+    <h2>Find add-ons</h2>
+    <form class="row" onsubmit="addonSearch();return false">
+      <input type="text" id="aq" style="flex:1;min-width:240px" value="${esc(a.q)}"
+        placeholder="Search, or paste a Modrinth, Hangar, SpigotMC or GitHub link">
+      <select id="asrc">${[["all","All sources"],["modrinth","Modrinth"],["hangar","Hangar"],["spigot","SpigotMC"]]
+        .map(([v,l])=>`<option value="${v}" ${a.source===v?"selected":""}>${l}</option>`).join("")}</select>
+      <button class="pri" type="submit">Search</button>
+    </form>
+    <div class="mut small" style="margin-top:6px">Results show whether each add-on supports ${esc(proxy?(j.project||"this proxy"):"Minecraft "+(j.mc||"?"))}. A pasted link finds that project directly, whatever the source box says.</div>
+    <div id="aresults">${addonResults()}</div>
+  </div>
+
+  <div class="card">
+    <h2>Installed add-ons <span class="mut small">${p.plugins.length}</span></h2>
+    <table><thead><tr><th>Add-on</th><th>Version</th><th>From</th><th></th></tr></thead><tbody>
+    ${p.plugins.map((x,i)=>`<tr>
+      <td><b>${esc(x.name)}</b>${x.store?` <a class="small" href="${esc(x.store)}" target="_blank" rel="noopener">${esc(x.store_name||"page")} ↗</a>`:""}<div class="mut small">${esc(x.file)}</div></td>
+      <td class="v">${esc(x.version)}</td>
+      <td class="small">${x.source?esc(STORE_NAMES[x.source]||x.source):`<span class="mut">unknown</span>`}</td>
+      <td style="text-align:right"><button class="danger" onclick="removeAddon(${i})">Remove</button></td></tr>`).join("")}
+    </tbody></table>
+    <div class="mut small" style="margin-top:6px">Remove moves the jar out of plugins/ into Craftsmith's data folder, so you can put it back. Its settings folder stays. The server unloads it at the next restart.</div>
+  </div>
+
+  ${p.disabled&&p.disabled.length?`<div class="card"><h2>Removed add-ons</h2>
+    ${p.disabled.map(f=>`<div class="row" style="padding:4px 0"><span class="v" style="flex:1">${esc(f)}</span>
+      <button onclick="enable('${esc(f)}')">Put back</button><button class="danger" onclick="purgeAddon('${esc(f)}')">Delete</button></div>`).join("")}
+    <div class="mut small">Put back takes effect at the next restart. Delete removes the jar for good.</div></div>`:""}`;
+  if(a.q && a.sid && a.sid!==p.id) addonSearch();  // compatibility depends on the server
+}
+function compatPill(r, p){
+  const j = p.jar||{}, proxy = isProxy(p);
+  if(!r.platform_ok) return `<span class="pill bad">not for ${esc(proxy?(j.project||"this proxy"):"Paper")}</span>`;
+  if(proxy) return "";
+  if(r.mc_ok===true) return `<span class="pill ok">supports ${esc(j.mc)}</span>`;
+  if(r.mc_ok===false) return `<span class="pill warn">no ${esc(j.mc)} tag</span>`;
+  return `<span class="pill" title="${esc(r.mc_note||"")}">MC not declared</span>`;
+}
+function addonResults(){
+  const a = state.addons, p = state.plan;
+  if(a.loading) return `<div class="mut" style="margin-top:12px">Searching…</div>`;
+  if(a.error) return `<div class="bad" style="margin-top:12px">${esc(a.error)}</div>`;
+  if(!a.res) return "";
+  return a.res.groups.map((g,gi)=>`
+    ${a.res.from_url?"":`<h3>${esc(STORE_NAMES[g.source]||g.source)} <span class="small">${g.results.length}</span></h3>`}
+    ${g.error?`<div class="bad small">${esc(g.error)}</div>`:!g.results.length?`<div class="mut small">No results.</div>`:""}
+    ${g.results.map((r,ri)=>`<div class="ares">
+      ${r.icon?`<img class="ic" src="${esc(r.icon)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">`:`<div class="ic"></div>`}
+      <div style="flex:1;min-width:0">
+        <div class="row" style="gap:6px"><a href="${esc(r.page)}" target="_blank" rel="noopener"><b>${esc(r.title)}</b> ↗</a>
+          ${r.author?`<span class="mut small">by ${esc(r.author)}</span>`:""}
+          ${a.res.from_url?`<span class="pill">${esc(STORE_NAMES[r.source]||r.source)}</span>`:""}
+          ${compatPill(r,p)} ${r.installed?`<span class="pill acc" title="${esc(r.installed)}">installed</span>`:""}</div>
+        ${r.description?`<div class="mut small desc">${esc(r.description)}</div>`:""}
+        <div class="mut small">${[r.downloads!=null?fmtN(r.downloads)+" downloads":"", r.stars!=null?fmtN(r.stars)+" stars":"", r.mc_note||""].filter(Boolean).map(esc).join(" · ")}</div>
+      </div>
+      <div style="flex:none">${r.installed?"":!r.platform_ok?"":!r.downloadable
+        ?`<a class="small" href="${esc(r.page)}" target="_blank" rel="noopener">${esc(r.note||"Get it there")} ↗</a>`
+        :`<button onclick="openInstall(${gi},${ri})">Install…</button>`}</div>
+    </div>`).join("")}`).join("");
+}
+async function addonSearch(){
+  const a = state.addons, p = state.plan;
+  if($("#aq")){ a.q = $("#aq").value.trim(); a.source = $("#asrc").value; }
+  if(!a.q){ a.res = null; a.error = null; $("#aresults").innerHTML = ""; return; }
+  a.loading = true; a.error = null; a.sid = p.id;
+  if($("#aresults")) $("#aresults").innerHTML = addonResults();
+  try{
+    a.res = await api(`/api/addons/search?${new URLSearchParams({server:p.id, q:a.q, source:a.source})}`);
+  }catch(e){ a.res = null; a.error = e.message; }
+  a.loading = false;
+  if(state.tab==="addons" && state.plan && state.plan.id===p.id && $("#aresults")) $("#aresults").innerHTML = addonResults();
+}
+async function openInstall(gi, ri){
+  const p = state.plan, r = state.addons.res.groups[gi].results[ri], proxy = isProxy(p);
+  const store = STORE_NAMES[r.source]||r.source;
+  $("#dlgBody").innerHTML = `<h2 style="margin-top:0">Install ${esc(r.title)}</h2><div class="mut">Loading versions from ${esc(store)}…</div>`;
+  if(!$("#dlg").open) $("#dlg").showModal();
+  let v;
+  try{ v = await api(`/api/addons/versions?${new URLSearchParams({server:p.id, source:r.source, ref:r.ref})}`); }
+  catch(e){ $("#dlgBody").innerHTML = `<h2 style="margin-top:0">Install ${esc(r.title)}</h2><div class="bad">${esc(e.message)}</div>`; return; }
+  const vs = v.versions||[];
+  if(!vs.length){
+    $("#dlgBody").innerHTML = `<h2 style="margin-top:0">Install ${esc(r.title)}</h2>
+      <div>${esc(store)} has no version Craftsmith can download for ${esc(proxy?(p.jar.project||"this proxy"):"this server")}.
+      <a href="${esc(r.page)}" target="_blank" rel="noopener">Open its page ↗</a></div>`;
+    return;
+  }
+  const pick = Math.max(0, vs.findIndex(o=>o.mc_ok!==false));
+  state.install = {r, vs};
+  $("#dlgBody").innerHTML = `<h2 style="margin-top:0">Install ${esc(r.title)}</h2>
+    <div class="mut small">From ${esc(store)} onto ${esc(p.name)}</div>
+    <div class="row" style="margin-top:12px"><label>Version <select id="iver">${vs.map((o,k)=>`<option value="${k}" ${k===pick?"selected":""}>${esc(verLabel(o,p,proxy))}</option>`).join("")}</select></label></div>
+    <div style="margin-top:10px"><label><input type="checkbox" id="irestart" ${v.running?"checked":"disabled"}>
+      ${v.running?`Restart ${esc(p.name)} now so it loads (players are disconnected)`:`${esc(p.name)} is stopped. It loads when the server starts.`}</label></div>
+    <div><label><input type="checkbox" id="ibackup"> Crafty backup first</label></div>
+    <div class="mut small" style="margin-top:8px">Craftsmith checks the download is a plugin, that it isn't installed already, and that the plugins it needs are installed.
+      It keeps checking ${esc(store)} for updates to it. Roll back in History removes it again.</div>
+    <div class="row" style="margin-top:12px"><button class="pri" onclick="doInstall()">Install</button></div>`;
+}
+async function doInstall(){
+  const p = state.plan, {r, vs} = state.install, o = vs[+$("#iver").value];
+  await run(api(`/api/servers/${p.id}/install`, {source:r.source, ref:r.ref, key:o.key,
+    restart:$("#irestart").checked, backup:$("#ibackup").checked}));
+}
+async function removeAddon(i){
+  const p = state.plan, x = p.plugins[i];
+  if(!confirm(`Remove ${x.name} from ${p.name}?\n\n${x.file} moves to Craftsmith's data folder, and you can put it back under Removed add-ons. Its settings folder stays.`)) return;
+  try{ await api(`/api/servers/${p.id}/disable`, {file:x.file}); }catch(e){ return alert(e.message); }
+  if(p.running && confirm(`${x.name} is removed. ${p.name} unloads it at the next restart.\n\nRestart ${p.name} now? Players are disconnected.`))
+    await run(api(`/api/servers/${p.id}/power`, {action:"restart"}));
+  select(p.id);
+}
+async function purgeAddon(f){
+  if(!confirm(`Delete ${f} for good? This can't be undone.`)) return;
+  try{ await api(`/api/servers/${state.plan.id}/purge`, {file:f}); }catch(e){ return alert(e.message); }
+  select(state.plan.id);
 }
 async function rollback(job, mcChanged){
   let force=false;
@@ -401,6 +562,7 @@ async function readiness(){
   }catch(e){ $("#ready").innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
 }
 (async()=>{
+  drawTabs();
   const s = await loadStatus();
   if(!s.crafty || s.crafty_ok===false) return;
   await loadServers();

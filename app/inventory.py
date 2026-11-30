@@ -141,7 +141,7 @@ def plugins(server_dir):
             continue
         desc = read_descriptor(p) or {}
         st = os.stat(p)
-        out.append({"file": fn, "name": desc.get("name") or fn[:-4], "version": desc.get("version", ""),
+        out.append({"file": fn, "name": desc.get("name") or fn[:-4], "id": desc.get("id"), "version": desc.get("version", ""),
                     "descriptor": desc.get("descriptor"), "depend": desc.get("depend", []),
                     "softdepend": desc.get("softdepend", []), "size": st.st_size, "mtime": st.st_mtime,
                     "website": desc.get("website", ""), "hashes": hashes(p), "valid": bool(desc)})

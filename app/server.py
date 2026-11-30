@@ -2,7 +2,7 @@
 import json, os, re, threading, time, traceback, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import config, crafty, jobs, net, planner, sources, store
+import addons, config, crafty, jobs, net, planner, sources, store
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _plans = {}  # (sid, target) -> (time, plan)
@@ -215,6 +215,22 @@ class H(BaseHTTPRequestHandler):
             with _plans_lock:
                 _plans.clear()
             return self._send(200, {"ok": True})
+        if method == "GET" and path in ("/api/addons/search", "/api/addons/versions"):
+            o = planner.overview(get_server(a.get("server") or ""))
+            if o.get("error"):
+                raise ValueError(o["error"])
+            kind, mc = o["kind"], (o.get("jar") or {}).get("mc")
+            if path.endswith("/search"):
+                r = addons.search(a.get("q"), a.get("source") or "all", kind, mc)
+                for g in r["groups"]:
+                    addons.mark_installed(g["results"], o["plugins"])
+                return self._send(200, dict(r, kind=kind, mc=mc))
+            src, ref = a.get("source"), a.get("ref")
+            if src not in sources.SOURCES or not ref:
+                raise ValueError("source and ref are required")
+            proxy = kind in sources.PROXIES
+            vs = [v for v in sources.versions(src, ref, kind, None if proxy else mc, None, 5) if v.get("url")]
+            return self._send(200, {"versions": vs, "kind": kind, "mc": mc, "running": o.get("running")})
         m = re.fullmatch(r"/api/jobs/(\d+)", path)
         if method == "GET" and m:
             j = store.job(int(m.group(1)))
@@ -252,6 +268,17 @@ class H(BaseHTTPRequestHandler):
                                                 "backup": b.get("backup", True) is not False,
                                                 "start_after": b.get("start_after", "auto")})
             return self._send(200, {"job": jid})
+        if sub == "install":
+            if b.get("source") not in sources.SOURCES or not b.get("ref") or not b.get("key"):
+                raise ValueError("source, ref and key are required")
+            forget(sid)
+            return self._send(200, {"job": jobs.submit(server, "install", {
+                "source": b["source"], "ref": str(b["ref"]), "key": str(b["key"]),
+                "restart": bool(b.get("restart")), "backup": bool(b.get("backup"))})})
+        if sub == "purge":
+            jobs.purge_plugin(server, b["file"])
+            refresh_later(sid)
+            return self._send(200, {"ok": True})
         if sub == "rollback":
             forget(sid)
             return self._send(200, {"job": jobs.submit(server, "rollback", {"job": int(b["job"]), "force": bool(b.get("force"))})})

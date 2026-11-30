@@ -50,6 +50,13 @@ don't support yet. The world gets upgraded on the first start and can't be downg
   upgrade.
 - **Finds broken things.** It reads the last start's log for plugins that failed to load or enable and
   their root cause, and finds duplicate plugin jars.
+- **Installs and removes add-ons.** The *Add-ons* tab searches Modrinth, Hangar and SpigotMC (one source
+  or all), or takes a pasted store link (Modrinth, Hangar, SpigotMC, GitHub, GeyserMC, luckperms.net) and
+  finds that project. Each result shows whether it supports the server's Minecraft version (or proxy)
+  and whether it's already installed. Installing picks a version, can back up first and restart the
+  server, and refuses a plugin that's already installed or whose required plugins are missing. The
+  add-on keeps updating from where it came from, and *Roll back* removes it. Removing moves the jar
+  to Craftsmith's data folder so it can be put back, or deleted for good.
 - **Holds, disables and controls servers.** You can hold a plugin at its current version, disable a
   plugin by moving it out of `plugins/` so it can be re-enabled later, and start, stop, restart or back
   up the server through Crafty.
