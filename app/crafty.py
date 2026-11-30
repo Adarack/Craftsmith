@@ -168,6 +168,41 @@ def _visible(path):
     return False
 
 
+def _zip_path(conf, f):
+    """A backup file as Crafty lists it (absolute, or relative to the config's folder) -> path here."""
+    f = str(f)
+    if not os.path.isabs(f):
+        f = os.path.join(conf.get("backup_location") or "", f)
+    return config.map_path(f)
+
+
+def _newest_size(conf, files):
+    for f in sorted((str(x) for x in files), key=os.path.basename, reverse=True):
+        try:
+            return os.path.getsize(_zip_path(conf, f))
+        except OSError:
+            continue
+    return 0
+
+
+def _expected_size(sid, conf, before):
+    """Estimated size of the new zip, for the progress bar: this config's newest earlier backup, or
+    on its first run the newest backup from the server's other configs (the same world, so a
+    similar size)."""
+    size = _newest_size(conf, before)
+    if size:
+        return size
+    try:
+        for other in backups(sid):
+            if other.get("backup_id") != conf["backup_id"]:
+                size = _newest_size(other, backup_files(sid, other["backup_id"]))
+                if size:
+                    return size
+    except CraftyError:
+        pass
+    return 0
+
+
 def run_backup(sid, log=print, progress=None):
     """Run Crafty's backup and wait until the new zip is complete. Returns (backup_id, file name).
 
@@ -190,14 +225,7 @@ def run_backup(sid, log=print, progress=None):
         raise CraftyError(f"Crafty's backup folder {loc} isn't mounted in this container, so Craftsmith "
                           "can't tell when the backup has finished. Mount Crafty's backups folder there (read-only)")
     before = {str(f) for f in backup_files(sid, bid)}
-    # estimate the final size from the newest earlier backup of this config
-    expected = 0
-    for f in sorted(before, reverse=True):
-        try:
-            expected = os.path.getsize(config.map_path(f))
-            break
-        except OSError:
-            continue
+    expected = _expected_size(sid, conf, before)
     # Crafty keeps a config's last status ("Failed" + message) until its next failure, so only a
     # status that changed after this backup started counts
     stale = backup_status(sid, bid)
@@ -215,7 +243,7 @@ def run_backup(sid, log=print, progress=None):
             if time.time() - t0 > 120:
                 raise CraftyError("Crafty didn't start writing a backup within 2 minutes (see Crafty's log)")
             continue
-        path = config.map_path(added[-1])
+        path = _zip_path(conf, added[-1])
         try:
             size = os.path.getsize(path)
         except OSError:

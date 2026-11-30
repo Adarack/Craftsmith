@@ -213,6 +213,7 @@ class TestBackupWait(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(dir=TMP)
         self.saved = {n: getattr(crafty, n) for n in ("pick_backup", "backup_files", "backup_status", "action")}
+        self.saved_backups = crafty.backups
         self.saved_time = crafty.time
         self.files = []
         self.status = {"status": "Failed", "message": "Permission denied: old.zip"}
@@ -239,6 +240,20 @@ class TestBackupWait(unittest.TestCase):
     def test_ignores_a_stale_failure(self):
         bid, name = crafty.run_backup(SID, lambda m: None)
         self.assertEqual((bid, name), ("b1", "new.zip"))
+
+    def test_first_backup_estimates_from_another_config(self):
+        other = os.path.join(TMP, "default-cfg")
+        os.makedirs(os.path.join(other, "d1"), exist_ok=True)
+        with open(os.path.join(other, "d1", "2026-11-29_03-00-00.zip"), "wb") as f:
+            f.write(b"x" * 5000)
+        mine = {"backup_id": "b1", "backup_location": self.dir}
+        crafty.backups = lambda sid: [mine, {"backup_id": "d1", "backup_location": other}]
+        files = {"b1": [], "d1": ["d1/2026-11-29_03-00-00.zip"]}  # relative, as Crafty sometimes lists them
+        crafty.backup_files = lambda sid, bid: files[bid]
+        try:
+            self.assertEqual(crafty._expected_size(SID, mine, []), 5000)
+        finally:
+            crafty.backups = self.saved_backups
 
     def test_reports_a_new_failure(self):
         def fail(sid, name, bid=None):
