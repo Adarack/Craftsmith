@@ -208,7 +208,8 @@ class H(BaseHTTPRequestHandler):
         if sub == "apply":
             forget(sid)
             jid = jobs.submit(server, "apply", {"target": b.get("target"), "server_build": bool(b.get("server_build")),
-                                                "plugins": list(b.get("plugins") or []), "force": bool(b.get("force")),
+                                                "plugins": list(b.get("plugins") or []), "replace": list(b.get("replace") or []),
+                                                "force": bool(b.get("force")),
                                                 "backup": b.get("backup", True) is not False,
                                                 "start_after": b.get("start_after", "auto")})
             return self._send(200, {"job": jid})

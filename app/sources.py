@@ -19,6 +19,16 @@ GEYSER = "https://download.geysermc.org/v2/projects"
 STABLE_MC = re.compile(r"^\d+(\.\d+)+$")
 
 
+def split_channel(ref):
+    """'ViaVersion@snapshot' -> ('ViaVersion', 'snapshot'). The suffix lets one plugin follow a
+    pre-release channel (Modrinth beta/alpha, Hangar Snapshot/Beta/...) without ALLOW_PRERELEASE."""
+    ref = (ref or "").strip()
+    if "@" in ref:
+        r, ch = ref.rsplit("@", 1)
+        return r.strip(), ch.strip().lower()
+    return ref, None
+
+
 def mc_tuple(v):
     return tuple(int(x) for x in re.findall(r"\d+", (v or "").split("-")[0]))
 
@@ -112,10 +122,10 @@ def modrinth_project(pid):
 RANK = {"release": 0, "beta": 1, "alpha": 2}
 
 
-def _modrinth_pick(versions, current=None):
+def _modrinth_pick(versions, current=None, channel=None):
     """Newest acceptable version, never older than the installed one. Betas are allowed when
-    ALLOW_PRERELEASE is on or the installed version is itself a beta/alpha."""
-    allowed, floor = (2 if config.ALLOW_PRERELEASE else 0), ""
+    ALLOW_PRERELEASE is on, the ref asks for them (id@beta), or the installed version is a beta."""
+    allowed, floor = (2 if config.ALLOW_PRERELEASE else RANK.get(channel or "release", 2)), ""
     if current:
         allowed = max(allowed, RANK.get(current.get("version_type"), 0))
         floor = current.get("date_published") or ""
@@ -132,20 +142,29 @@ def modrinth_version(vid):
         return None
 
 
-def modrinth_latest(pid, kind, mc=None, current_id=None):
-    params = {"loaders": LOADERS.get(kind, LOADERS["paper"])}
-    if mc and kind not in PROXIES:
-        params["game_versions"] = [mc]
-    vs = net.get_json(f"{MODRINTH}/project/{pid}/version?" + net.qs(**params), TTL) or []
-    v = _modrinth_pick(vs, modrinth_version(current_id) if current_id else None)
-    if not v:
-        return None
+def _modrinth_info(pid, v):
     f = next((f for f in v["files"] if f.get("primary")), v["files"][0])
     return {"version": v["version_number"], "version_id": v["id"], "url": f["url"], "filename": f["filename"],
             "hashes": {k: f["hashes"][k] for k in ("sha1", "sha512") if k in f["hashes"]},
             "compat": "declared", "channel": v.get("version_type"),
             "page": f"https://modrinth.com/plugin/{pid}/version/{v['id']}",
             "game_versions": v.get("game_versions", [])}
+
+
+def modrinth_version_file(vid):
+    """The file of one exact Modrinth version (to swap a repackaged copy for the official one)."""
+    v = modrinth_version(vid)
+    return _modrinth_info(v["project_id"], v) if v else None
+
+
+def modrinth_latest(ref, kind, mc=None, current_id=None):
+    pid, channel = split_channel(ref)
+    params = {"loaders": LOADERS.get(kind, LOADERS["paper"])}
+    if mc and kind not in PROXIES:
+        params["game_versions"] = [mc]
+    vs = net.get_json(f"{MODRINTH}/project/{pid}/version?" + net.qs(**params), TTL) or []
+    v = _modrinth_pick(vs, modrinth_version(current_id) if current_id else None, channel)
+    return _modrinth_info(pid, v) if v else None
 
 
 # ---------------------------------------------------------------- Hangar
@@ -165,12 +184,14 @@ def _hangar_matches(mc, declared):
     return False
 
 
-def hangar_latest(slug, kind, mc=None):
+def hangar_latest(ref, kind, mc=None):
+    slug, channel = split_channel(ref)
+    ok_channels = {"release"} | ({channel} if channel else set())
     plat = HANGAR_PLATFORM.get(kind, "PAPER")
     d = net.get_json(f"{HANGAR}/projects/{slug}/versions?" + net.qs(limit=25, offset=0, platform=plat), TTL) or {}
-    for v in d.get("result", []):
+    for v in sorted(d.get("result", []), key=lambda v: v.get("createdAt") or "", reverse=True):
         chan = ((v.get("channel") or {}).get("name") or "Release").lower()
-        if not config.ALLOW_PRERELEASE and chan not in ("release",):
+        if not config.ALLOW_PRERELEASE and chan not in ok_channels:
             continue
         declared = (v.get("platformDependencies") or {}).get(plat, [])
         if mc and kind not in PROXIES and declared and not _hangar_matches(mc, declared):
@@ -183,7 +204,7 @@ def hangar_latest(slug, kind, mc=None):
         return {"version": v["name"], "url": url, "filename": fi.get("name") or f"{slug}-{v['name']}.jar",
                 "hashes": {"sha256": fi.get("sha256Hash")} if fi.get("sha256Hash") else {},
                 "compat": "declared" if declared else "unknown", "channel": chan,
-                "page": f"https://hangar.papermc.io/{(v.get('author') or '')}/{slug}".replace("//" + slug, "/" + slug),
+                "page": f"https://hangar.papermc.io/{slug}",
                 "external": not dl.get("downloadUrl")}
     return None
 
@@ -243,16 +264,38 @@ def github_latest(ref, kind=None, mc=None):
     return None
 
 
+# ---------------------------------------------------------------- LuckPerms (luckperms.net)
+
+LUCKPERMS_PLATFORM = {"velocity": "velocity", "waterfall": "bungee", "bungeecord": "bungee", "folia": "bukkit"}
+
+
+def luckperms_latest(ref=None, kind=None, mc=None):
+    d = net.get_json("https://metadata.luckperms.net/data/all", TTL)
+    url = (d.get("downloads") or {}).get(LUCKPERMS_PLATFORM.get(kind, "bukkit"))
+    if not url:
+        return None
+    return {"version": d.get("version"), "url": url, "filename": url.rsplit("/", 1)[-1], "hashes": {},
+            "compat": "unknown", "channel": "release", "page": "https://luckperms.net/download",
+            "note": "luckperms.net follows the newest Minecraft release"}
+
+
 SOURCES = {
     "modrinth": modrinth_latest,
     "hangar": hangar_latest,
     "spigot": spigot_latest,
     "geyser": geyser_latest,
     "github": github_latest,
+    "luckperms": luckperms_latest,
 }
 
-# Plugins whose home isn't Modrinth/Hangar-by-hash but is well known
+# Official homes of well-known plugins. These win over a Modrinth file-hash match, because a
+# hash match only says the file is *also* on Modrinth.
 KNOWN = {
+    "luckperms": ("luckperms", "luckperms"),
+    "venturechat": ("spigot", "771"),
+    "viaversion": ("hangar", "ViaVersion"),
+    "viabackwards": ("hangar", "ViaBackwards"),
+    "viarewind": ("hangar", "ViaRewind"),
     "floodgate": ("geyser", "floodgate"),
     "geyser-spigot": ("geyser", "geyser"),
     "geyser-velocity": ("geyser", "geyser"),

@@ -14,11 +14,19 @@ don't support yet. The world gets upgraded on the first start and can't be downg
   to the exact build from its sha256, and reads every plugin's name, version and dependencies.
 - **Finds where each plugin comes from.** It tries these in order:
   1. A source you set yourself.
-  2. Modrinth's file-hash lookup.
-  3. Built-ins (Geyser, Floodgate, ProtocolLib).
+  2. Official sources it knows: luckperms.net, GeyserMC (Geyser, Floodgate), Hangar (ViaVersion,
+     ViaBackwards, ViaRewind), SpigotMC (VentureChat) and GitHub (ProtocolLib).
+  3. Modrinth's file-hash lookup.
   4. PluginPortal's records.
 
-  Hangar, SpigotMC (through Spiget), GeyserMC and GitHub releases are also supported.
+  The sources are Modrinth, Hangar, SpigotMC (through Spiget), GeyserMC, luckperms.net and GitHub
+  releases. Add `@beta` or `@snapshot` to a source to follow that channel for one plugin, e.g.
+  `ViaVersion@snapshot`.
+- **Replaces repackaged copies.** PluginPortal saves plugins as `[PP] Name (SOURCE).jar`. Craftsmith can
+  swap each one for the official file under its official name: the newest compatible version, or the
+  same version when nothing newer fits. It removes the `[PP]` copy, and rollback puts it back. Once
+  nothing is left for PluginPortal, AutoUpdateGeyser or AutoViaUpdater to manage, disable them so they
+  don't change jars behind Craftsmith's back.
 - **Checks compatibility per Minecraft version.** Pick a target version and every plugin shows one of:
   - **update available:** a newer version exists.
   - **up to date**

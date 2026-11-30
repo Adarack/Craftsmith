@@ -88,11 +88,12 @@ const STATUS = {
   unknown:["source unknown","warn"], held:["held","warn"], error:["lookup failed","bad"], manual:["newer, manual download","warn"]
 };
 const SOURCE_HINT = {
-  modrinth:"Modrinth project slug or ID, e.g. worldedit",
-  hangar:"Hangar project slug, e.g. ViaVersion",
+  modrinth:"Modrinth project slug or ID, e.g. worldedit (add @beta to follow betas)",
+  hangar:"Hangar project slug, e.g. ViaVersion (add @snapshot to follow snapshots)",
   spigot:"SpigotMC resource ID (number in the URL), e.g. 34315",
   geyser:"geyser or floodgate",
-  github:"owner/repo, optionally :regex for the asset, e.g. dmulloy2/ProtocolLib:^ProtocolLib\\.jar$"
+  github:"owner/repo, optionally :regex for the asset, e.g. dmulloy2/ProtocolLib:^ProtocolLib\\.jar$",
+  luckperms:"luckperms (official luckperms.net builds)"
 };
 
 async function loadStatus(){
@@ -148,7 +149,7 @@ function render(){
   const proxy = ["velocity","waterfall","bungeecord"].includes(p.kind);
   const opts = (p.mc_options||[]).map(v=>`<option ${v===p.target?"selected":""}>${esc(v)}</option>`).join("");
   const su = p.server_update;
-  const canUpd = p.plugins.filter(x=>x.status==="update");
+  const canUpd = p.plugins.filter(x=>x.status==="update"||x.replacement);
   const health = (p.health||{}).issues||[];
   const dups = Object.entries(p.duplicates||{});
   $("#detail").innerHTML = `
@@ -186,8 +187,9 @@ function render(){
       if(x.status==="no_compatible" && !p.mc_change) st = ["not tagged for "+p.target,"warn"];
       const held = x.status==="held";
       return `<tr>
-        <td>${x.status==="update"?`<input type="checkbox" class="pchk" value="${esc(x.file)}" checked>`:""}</td>
-        <td><b>${esc(x.name)}</b><div class="mut small">${esc(x.file)}</div>
+        <td>${x.replacement?`<input type="checkbox" class="rchk" value="${esc(x.file)}" checked title="Replace with the official file">`
+          :x.status==="update"?`<input type="checkbox" class="pchk" value="${esc(x.file)}" checked>`:""}</td>
+        <td><b>${esc(x.name)}</b>${x.repackaged?` <span class="pill warn" title="PluginPortal's renamed copy">PP</span>`:""}<div class="mut small">${esc(x.file)}</div>
           ${x.depend&&x.depend.length?`<div class="mut small">needs ${esc(x.depend.join(", "))}</div>`:""}</td>
         <td class="v">${esc(x.version)}</td>
         <td class="small" title="${esc(x.ref||"")}${x.how?" (found by "+esc(x.how)+")":""}">${x.source?esc(x.source):`<span class="mut">—</span>`}
@@ -195,6 +197,7 @@ function render(){
         <td><span class="pill ${st[1]}">${esc(st[0])}</span>${x.error?`<div class="bad small">${esc(x.error.slice(0,140))}</div>`:""}</td>
         <td class="v">${c.version?(c.page?`<a href="${esc(c.page)}" target="_blank" rel="noopener">${esc(c.version)}</a>`:esc(c.version)):""}
           ${c.channel&&c.channel!=="release"?`<span class="pill warn">${esc(c.channel)}</span>`:""}
+          ${x.replacement?`<div class="small">official: ${esc(x.replacement.filename)}${x.replacement.version!==c.version?" ("+esc(x.replacement.version)+")":""}</div>`:""}
           ${c.compat==="unknown"&&c.version?`<div class="mut small">MC support not declared${c.note?": "+esc(c.note):""}</div>`:""}</td>
         <td class="small" style="white-space:nowrap"><a href="#" onclick="hold('${esc(x.name)}',${!held});return false">${held?"unhold":"hold"}</a> ·
           <a href="#" class="bad" onclick="disable('${esc(x.file)}');return false">disable</a></td></tr>`;}).join("")}
@@ -241,14 +244,16 @@ async function power(action){
 async function apply(){
   const p = state.plan;
   const plugins = [...document.querySelectorAll(".pchk:checked")].map(e=>e.value);
+  const replace = [...document.querySelectorAll(".rchk:checked")].map(e=>e.value);
   const srv = !!($("#srvUpd")&&$("#srvUpd").checked);
-  if(!plugins.length && !srv) return alert("Nothing selected.");
+  if(!plugins.length && !replace.length && !srv) return alert("Nothing selected.");
   const lines = [];
   if(srv) lines.push(`Server jar → ${p.server_update.project} ${p.server_update.version} build ${p.server_update.build}`);
   plugins.forEach(f=>{ const x=p.plugins.find(y=>y.file===f); lines.push(`${x.name} ${x.version} → ${x.candidate.version}`); });
+  replace.forEach(f=>{ const x=p.plugins.find(y=>y.file===f); lines.push(`${x.name} ${x.version} → official ${x.replacement.filename}`); });
   if(p.mc_change) lines.unshift(`!! Minecraft ${p.jar.mc} → ${p.target}: the world is upgraded and can't be downgraded.`);
   if(!confirm(`Apply to ${p.name}?\n\n${lines.join("\n")}\n\nThe server ${p.running?"will be stopped and started again":"is stopped and will stay stopped"}.`)) return;
-  await run(api(`/api/servers/${p.id}/apply`,{target:p.target, server_build:srv, plugins,
+  await run(api(`/api/servers/${p.id}/apply`,{target:p.target, server_build:srv, plugins, replace,
     backup:$("#optBackup").checked, force:!!($("#optForce")&&$("#optForce").checked)}));
 }
 async function rollback(job, mcChanged){

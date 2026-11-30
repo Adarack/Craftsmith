@@ -48,14 +48,15 @@ def _identify(sid, sdir, plugs):
     for p in plugs:
         n = p["name"].lower()
         mr = _mr_ident.get(p["hashes"]["sha1"])
+        p["repackaged"] = p["file"].startswith("[PP]")  # PluginPortal's renamed copy
+        if mr:
+            p["modrinth_project"], p["modrinth_version_id"] = mr["project"], mr["version_id"]
         if n in links:
             p["source"], p["ref"], p["how"] = links[n][0], links[n][1], "set by you"
+        elif n in sources.KNOWN:
+            p["source"], p["ref"], p["how"] = sources.KNOWN[n][0], sources.KNOWN[n][1], "official (built-in)"
         elif mr:
             p["source"], p["ref"], p["how"] = "modrinth", mr["project"], "file hash"
-            p["source_version"] = mr["version"]
-            p["source_version_id"] = mr["version_id"]
-        elif n in sources.KNOWN:
-            p["source"], p["ref"], p["how"] = sources.KNOWN[n][0], sources.KNOWN[n][1], "built-in"
         elif p["hashes"]["sha256"] in pp_hash:
             p["source"], p["ref"], p["how"] = pp_hash[p["hashes"]["sha256"]] + ("PluginPortal",)
         elif n in pp_name:
@@ -95,7 +96,8 @@ def overview(s):
 
 def _lookup(p, kind, mc):
     try:
-        return sources.latest(p["source"], p["ref"], kind, mc, p.get("source_version_id")), None
+        cur = p.get("modrinth_version_id") if p["source"] == "modrinth" and sources.split_channel(p["ref"])[0] == p.get("modrinth_project") else None
+        return sources.latest(p["source"], p["ref"], kind, mc, cur), None
     except Exception as e:
         return None, str(e)
 
@@ -103,11 +105,15 @@ def _lookup(p, kind, mc):
 def _is_current(p, cand):
     if not cand:
         return False
-    if p.get("source_version_id") and cand.get("version_id") == p["source_version_id"]:
+    if p.get("modrinth_version_id") and cand.get("version_id") == p["modrinth_version_id"]:
         return True
-    for k, v in (cand.get("hashes") or {}).items():
-        if v and p["hashes"].get(k) == v.lower():
-            return True
+    hashes = {k: v for k, v in (cand.get("hashes") or {}).items() if v}
+    if any(p["hashes"].get(k) == v.lower() for k, v in hashes.items()):
+        return True
+    if hashes:
+        # the source says exactly which file it serves and this isn't it: only the same full
+        # version string counts (snapshots reuse "5.12.4-SNAPSHOT" across builds)
+        return (cand.get("version") or "").lower().lstrip("v") == (p.get("version") or "").lower().lstrip("v")
     if cand.get("build") and re.search(r"\bb%s\b" % cand["build"], p.get("version") or ""):
         return True
     cv, iv = _norm(cand.get("version")), _norm(p.get("version"))
@@ -188,6 +194,20 @@ def plan(s, target=None):
         else:
             p["status"] = "update"
 
+    # the official file to swap a repackaged ([PP]) copy for: the update if there is one,
+    # otherwise the same version straight from Modrinth
+    for p in o["plugins"]:
+        if not p.get("repackaged") or p.get("status") == "held":
+            continue
+        c = p.get("candidate")
+        if c and c.get("url") and p["status"] in ("update", "current"):
+            p["replacement"] = c
+        elif p.get("modrinth_version_id"):
+            try:
+                p["replacement"] = sources.modrinth_version_file(p["modrinth_version_id"])
+            except Exception:
+                pass
+
     if o["mc_change"]:
         for p in o["plugins"]:
             if p["status"] == "no_compatible":
@@ -207,5 +227,6 @@ def plan(s, target=None):
                                  "(it may jump Minecraft versions). Use Craftsmith to update instead.")
     o["counts"] = {k: sum(1 for p in o["plugins"] if p.get("status") == k)
                    for k in ("update", "current", "no_compatible", "unknown", "held", "error", "manual")}
+    o["counts"]["repackaged"] = sum(1 for p in o["plugins"] if p.get("repackaged"))
     o["checked"] = time.time()
     return o

@@ -126,11 +126,37 @@ def _apply(jid, server, req, log):
         raise RuntimeError("blocked: " + "; ".join(p["blockers"]))
 
     want = set(req.get("plugins") or [])
-    updates = [x for x in p["plugins"] if x["file"] in want and x.get("status") == "update"]
+    swap = set(req.get("replace") or [])  # repackaged files to swap for the official file + name
+    items = []  # (plugin, candidate, file name to install as)
+    for x in p["plugins"]:
+        if x["file"] in swap:
+            c = x.get("replacement")
+            if not c or not c.get("url"):
+                raise RuntimeError(f"{x['name']}: no official download found to replace {x['file']} with")
+            name = os.path.basename(c.get("filename") or "")
+            if not name.lower().endswith(".jar"):
+                name = re.sub(r"[^\w.+-]", "", x["name"]) + ".jar"
+            items.append((x, c, name))
+        elif x["file"] in want and x.get("status") == "update":
+            c, name = x["candidate"], x["file"]
+            # a file named after its version (Chunky-Paper-1.5.66.jar) takes the new file's name
+            ver = re.split(r"[\s+(]", (x.get("version") or "").lstrip("vV"))[0]
+            new = os.path.basename(c.get("filename") or "")
+            if ver and len(ver) >= 3 and ver in name and new.lower().endswith(".jar"):
+                name = new
+            items.append((x, c, name))
+    names = [n for _, _, n in items]
+    if len(set(n.lower() for n in names)) != len(names):
+        raise RuntimeError("two plugins would get the same file name: " + ", ".join(names))
+    leaving = {x["file"].lower() for x, _, _ in items}
+    present = {f.lower() for f in os.listdir(os.path.join(sdir, "plugins"))}
+    for x, _, n in items:
+        if n.lower() != x["file"].lower() and n.lower() in present and n.lower() not in leaving:
+            raise RuntimeError(f"{x['name']}: plugins/{n} already exists (a duplicate copy?). Disable it first")
     srv = p.get("server_update") if req.get("server_build") else None
     if p["mc_change"] and not srv:
         raise RuntimeError("changing the Minecraft version needs the server jar update selected")
-    if not updates and not srv:
+    if not items and not srv:
         return {"message": "nothing to do", "_status": "done"}
 
     # 1. download everything first, verify
@@ -142,8 +168,7 @@ def _apply(jid, server, req, log):
             net.download(srv["url"], os.path.join(stage, "server.jar"), srv["hashes"])
             if not zipfile.is_zipfile(os.path.join(stage, "server.jar")):
                 raise RuntimeError("downloaded server jar isn't a jar")
-        for x in updates:
-            c = x["candidate"]
+        for x, c, _ in items:
             dest = os.path.join(stage, "p_" + x["file"])
             log(f"Downloading {x['name']} {c['version']}" + ("" if c.get("hashes") else " (source gives no checksum)"))
             net.download(c["url"], dest, c.get("hashes"))
@@ -182,16 +207,20 @@ def _apply(jid, server, req, log):
                                       "from": f"{p['jar'].get('project')} {p['jar'].get('version')} build {p['jar'].get('build')}",
                                       "to": f"{srv['project']} {srv['version']} build {srv['build']}"}
             log(f"Server jar: {manifest['server_jar']['from']} -> {manifest['server_jar']['to']}")
-        for x in updates:
+        for x, c, new_name in items:
             path = os.path.join(sdir, "plugins", x["file"])
+            new_path = os.path.join(sdir, "plugins", new_name)
             shutil.copy2(path, os.path.join(rb, "plugins", x["file"]))
-            tmp = path + ".craftsmith-new"
+            tmp = new_path + ".craftsmith-new"
             shutil.copyfile(os.path.join(stage, "p_" + x["file"]), tmp)
             _chown_like(tmp, path)
-            os.replace(tmp, path)
-            manifest["plugins"].append({"file": x["file"], "name": x["name"], "from": x["version"],
-                                        "to": x["candidate"]["version"]})
-            log(f"{x['name']}: {x['version']} -> {x['candidate']['version']}")
+            os.replace(tmp, new_path)
+            if new_name != x["file"]:
+                os.remove(path)
+            manifest["plugins"].append({"file": x["file"], "new_file": new_name, "name": x["name"],
+                                        "from": x["version"], "to": c["version"]})
+            log(f"{x['name']}: {x['version']} -> {c['version']}"
+                + (f" ({x['file']} -> {new_name})" if new_name != x["file"] else ""))
         json.dump(manifest, open(os.path.join(rb, "manifest.json"), "w"), indent=1)
         _prune_rollbacks(sid)
     finally:
@@ -200,7 +229,7 @@ def _apply(jid, server, req, log):
     # 5. start and read the log
     start_after = req.get("start_after", "auto")
     if start_after is True or (start_after == "auto" and was_running):
-        res = _start_and_check(sid, sdir, log, [x["name"] for x in updates], known)
+        res = _start_and_check(sid, sdir, log, [x["name"] for x, _, _ in items], known)
     else:
         log("Server was stopped before; leaving it stopped")
         res = {"_status": "done"}
@@ -249,6 +278,9 @@ def _rollback(jid, server, req, log):
         log(f"Server jar back to {m['server_jar']['from']}")
     for x in m["plugins"]:
         path = os.path.join(sdir, "plugins", x["file"])
+        new = x.get("new_file")
+        if new and new != x["file"] and os.path.exists(os.path.join(sdir, "plugins", new)):
+            os.remove(os.path.join(sdir, "plugins", new))
         shutil.copy2(os.path.join(rb, "plugins", x["file"]), path + ".craftsmith-new")
         _chown_like(path + ".craftsmith-new", path if os.path.exists(path) else os.path.join(sdir, "plugins"))
         os.replace(path + ".craftsmith-new", path)
