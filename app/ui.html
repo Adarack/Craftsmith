@@ -51,6 +51,7 @@ label{cursor:pointer}
 .bar{height:8px;background:var(--chip);border-radius:99px;overflow:hidden;margin:4px 0}
 .bar>i{display:block;height:100%;background:var(--acc);border-radius:99px;transition:width .8s ease}
 .barlbl{display:flex;justify-content:space-between;font-size:12px;color:var(--mut)}
+select.vsel.picked{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
 </style>
 </head>
 <body>
@@ -163,7 +164,6 @@ function render(){
   const proxy = ["velocity","waterfall","bungeecord"].includes(p.kind);
   const opts = (p.mc_options||[]).map(v=>`<option ${v===p.target?"selected":""}>${esc(v)}</option>`).join("");
   const su = p.server_update;
-  const canUpd = p.plugins.filter(x=>x.status==="update"||x.replacement);
   const health = (p.health||{}).issues||[];
   const dups = Object.entries(p.duplicates||{});
   $("#detail").innerHTML = `
@@ -185,7 +185,7 @@ function render(){
       <span class="sp" style="flex:1"></span>
       ${proxy?"":`<label class="mut">Target Minecraft <select onchange="state.target=this.value;select('${p.id}')">${opts}</select></label>`}
     </div>
-    ${su?`<div style="margin-top:8px"><label><input type="checkbox" id="srvUpd" checked> Update to <b>${esc(su.project)} ${esc(su.version)} build ${su.build}</b></label>
+    ${su?`<div style="margin-top:8px"><label><input type="checkbox" id="srvUpd" checked onchange="syncApply()"> Update to <b>${esc(su.project)} ${esc(su.version)} build ${su.build}</b></label>
       <span class="mut small">${esc(su.channel||"")} · ${esc((su.time||"").slice(0,10))}</span>
       ${su.changes&&su.changes.length?`<ul class="msgs mut small">${su.changes.map(c=>`<li>${esc(c)}</li>`).join("")}</ul>`:""}</div>`
       :`<div class="ok small" style="margin-top:6px">${j.build?"Newest build for "+esc(p.target)+".":""}</div>`}
@@ -201,8 +201,8 @@ function render(){
       if(x.status==="no_compatible" && !p.mc_change) st = ["not tagged for "+p.target,"warn"];
       const held = x.status==="held";
       return `<tr>
-        <td>${x.replacement?`<input type="checkbox" class="rchk" value="${esc(x.file)}" checked title="Replace with the official file">`
-          :x.status==="update"?`<input type="checkbox" class="pchk" value="${esc(x.file)}" checked>`:""}</td>
+        <td>${x.replacement?`<input type="checkbox" class="rchk" id="chk_${i}" value="${esc(x.file)}" checked title="Replace with the official file" onchange="syncApply()">`
+          :x.status==="update"?`<input type="checkbox" class="pchk" id="chk_${i}" value="${esc(x.file)}" checked onchange="syncApply()">`:""}</td>
         <td><b>${esc(x.name)}</b>${x.store?` <a class="small" href="${esc(x.store)}" target="_blank" rel="noopener" title="Open its ${esc(x.store_name||"store")} page">${esc(x.store_name||"page")} ↗</a>`:""}${x.repackaged?` <span class="pill warn" title="PluginPortal's renamed copy">PP</span>`:""}<div class="mut small">${esc(x.file)}</div>
           ${x.depend&&x.depend.length?`<div class="mut small">needs ${esc(x.depend.join(", "))}</div>`:""}</td>
         <td class="v">${esc(x.version)}</td>
@@ -221,9 +221,10 @@ function render(){
       <label><input type="checkbox" id="optBackup" checked> Crafty backup first</label>
       ${p.blockers&&p.blockers.length&&p.mc_change?`<label class="bad"><input type="checkbox" id="optForce"> Go ahead despite the blockers</label>`:""}
       <span style="flex:1"></span>
-      <button class="pri" onclick="apply()" ${(!su&&!canUpd.length)||(p.hard_blockers||[]).length?"disabled":""}>Apply selected</button>
+      <button class="pri" id="applyBtn" onclick="apply()">Apply selected</button>
     </div>
-    <div class="mut small">Apply = download + verify → Crafty backup → stop → swap (old files kept for rollback) → start → read the log.</div>
+    <div class="mut small">Apply = download + verify → Crafty backup → stop → swap (old files kept for rollback) → start → read the log.
+      A version picked under <i>Install version</i> replaces that row's update.</div>
   </div>
 
   ${health.length||dups.length?`<div class="card"><h2>Last start <span class="mut small">logs/latest.log${(p.health||{}).started?" · started OK":""}</span></h2>
@@ -234,6 +235,29 @@ function render(){
     <div class="mut small">Kept in Craftsmith's data folder. Changes take effect at the next restart.</div></div>`:""}
 
   <div class="card" id="jobs"><h2>History</h2><div class="mut">Loading…</div></div>`;
+  sizePickers();
+  syncApply();
+}
+// every version dropdown as wide as the widest one (each sizes itself to its longest label)
+function sizePickers(){
+  const sels = [...document.querySelectorAll("select.vsel")];
+  sels.forEach(s=>s.style.width="");
+  const w = Math.max(0, ...sels.map(s=>s.offsetWidth));
+  if(w) sels.forEach(s=>s.style.width=w+"px");
+}
+function pickedPins(){
+  return [...document.querySelectorAll("select.vsel")].filter(s=>s.value).map(s=>({i:+s.dataset.i, key:s.value}));
+}
+// a picked version takes over its row: grey out that row's update/replace checkbox
+function syncApply(){
+  const p = state.plan, btn = $("#applyBtn"); if(!p || !btn) return;
+  document.querySelectorAll("select.vsel").forEach(s=>{
+    const c = $("#chk_"+s.dataset.i); if(c) c.disabled = !!s.value;
+    s.classList.toggle("picked", !!s.value);
+  });
+  const any = pickedPins().length || ($("#srvUpd")&&$("#srvUpd").checked)
+    || [...document.querySelectorAll(".pchk:checked,.rchk:checked")].some(c=>!c.disabled);
+  btn.disabled = !any || (p.hard_blockers||[]).length>0;
 }
 async function loadJobs(){
   const p = state.plan; if(!p) return;
@@ -257,18 +281,30 @@ async function power(action){
   await run(api(`/api/servers/${state.plan.id}/power`,{action}));
 }
 async function apply(){
-  const p = state.plan;
-  const plugins = [...document.querySelectorAll(".pchk:checked")].map(e=>e.value);
-  const replace = [...document.querySelectorAll(".rchk:checked")].map(e=>e.value);
+  const p = state.plan, proxy = ["velocity","waterfall","bungeecord"].includes(p.kind);
+  const picked = pickedPins();
+  const pins = {}; picked.forEach(({i,key})=>pins[p.plugins[i].file]=key);
+  const plugins = [...document.querySelectorAll(".pchk:checked")].map(e=>e.value).filter(f=>!(f in pins));
+  const replace = [...document.querySelectorAll(".rchk:checked")].map(e=>e.value).filter(f=>!(f in pins));
   const srv = !!($("#srvUpd")&&$("#srvUpd").checked);
-  if(!plugins.length && !replace.length && !srv) return alert("Nothing selected.");
-  const lines = [];
+  if(!plugins.length && !replace.length && !srv && !picked.length) return alert("Nothing selected.");
+  const lines = [], notes = new Set();
   if(srv) lines.push(`Server jar → ${p.server_update.project} ${p.server_update.version} build ${p.server_update.build}`);
   plugins.forEach(f=>{ const x=p.plugins.find(y=>y.file===f); lines.push(`${x.name} ${x.version} → ${x.candidate.version}`); });
   replace.forEach(f=>{ const x=p.plugins.find(y=>y.file===f); lines.push(`${x.name} ${x.version} → official ${x.replacement.filename}`); });
+  picked.forEach(({i,key})=>{
+    const x = p.plugins[i], opts = x.options||[], o = opts.find(v=>v.key===key), at = opts.findIndex(v=>v.installed);
+    const flags = [];
+    if(at>=0 && opts.indexOf(o)>at){ flags.push("OLDER"); notes.add("OLDER: its config may not read settings the newer version wrote."); }
+    if(o.mc_ok===false && !proxy){ flags.push("not tagged for "+p.target); notes.add(`Not tagged for ${p.target}: it may refuse to load (check the log afterwards).`); }
+    if(o.channel && o.channel!=="release") flags.push(o.channel);
+    if(opts.indexOf(o)>0) notes.add("Craftsmith keeps offering the newest version. Hold a plugin to stay on the version you picked.");
+    lines.push(`${x.name} ${x.version} → ${o.version}${flags.length?"  ["+flags.join(", ")+"]":""}`);
+  });
   if(p.mc_change) lines.unshift(`!! Minecraft ${p.jar.mc} → ${p.target}: the world is upgraded and can't be downgraded.`);
-  if(!confirm(`Apply to ${p.name}?\n\n${lines.join("\n")}\n\nThe server ${p.running?"will be stopped and started again":"is stopped and will stay stopped"}.`)) return;
-  await run(api(`/api/servers/${p.id}/apply`,{target:p.target, server_build:srv, plugins, replace,
+  const extra = notes.size ? "\n\n" + [...notes].join("\n") : "";
+  if(!confirm(`Apply to ${p.name}?\n\n${lines.join("\n")}${extra}\n\nThe server ${p.running?"will be stopped and started again":"is stopped and will stay stopped"}.`)) return;
+  await run(api(`/api/servers/${p.id}/apply`,{target:p.target, server_build:srv, plugins, replace, pins,
     backup:$("#optBackup").checked, force:!!($("#optForce")&&$("#optForce").checked)}));
 }
 function verLabel(o, p, proxy){
@@ -276,32 +312,17 @@ function verLabel(o, p, proxy){
   if(o.date) bits.push(String(o.date).slice(0,10));
   if(o.installed) bits.push("installed");
   if(o.channel && o.channel!=="release") bits.push(o.channel);
-  if(o.mc_ok===false && !proxy) bits.push("not tagged for "+p.target);
+  if(o.mc_ok===false && !proxy) bits.push("⚠ no "+p.target+" tag");
   return bits.join(" · ");
 }
 function verPicker(x, i, p, proxy){
   const opts = x.options||[];
   if(!opts.length) return `<span class="mut">—</span>`;
   const one = opts.length===1 ? ` title="This source only offers its newest version"` : "";
-  return `<div class="row" style="flex-wrap:nowrap"><select id="ver_${i}"${one} style="max-width:230px">
-      <option value="">Pick a version…</option>
+  return `<select class="vsel" id="ver_${i}" data-i="${i}"${one} onchange="syncApply()">
+      <option value="">Keep</option>
       ${opts.map(o=>`<option value="${esc(o.key)}" ${o.installed?"disabled":""}>${esc(verLabel(o,p,proxy))}</option>`).join("")}
-    </select><button onclick="installVersion(${i})">Install</button></div>`;
-}
-async function installVersion(i){
-  const p = state.plan, x = p.plugins[i], proxy = ["velocity","waterfall","bungeecord"].includes(p.kind);
-  const key = $("#ver_"+i).value;
-  if(!key) return alert("Pick a version first.");
-  const opts = x.options||[], o = opts.find(v=>v.key===key);
-  const at = opts.findIndex(v=>v.installed);
-  const lines = [`${x.name} ${x.version} → ${o.version}`];
-  if(at>=0 && opts.indexOf(o)>at) lines.push("", "This is OLDER than the installed version. Its config may not read settings the newer one wrote.");
-  if(o.mc_ok===false && !proxy) lines.push("", `This version doesn't declare Minecraft ${p.target}. It may refuse to load (check the log afterwards).`);
-  if(o.channel && o.channel!=="release") lines.push("", `This is a ${o.channel} build.`);
-  if(at<0 || opts.indexOf(o)>0) lines.push("", "Craftsmith will keep offering the newest version. Hold the plugin to stay on this one.");
-  if(!confirm(`Install on ${p.name}?\n\n${lines.join("\n")}\n\n${$("#optBackup").checked?"A Crafty backup runs first. ":""}The server ${p.running?"will be stopped and started again":"is stopped and will stay stopped"}.`)) return;
-  await run(api(`/api/servers/${p.id}/apply`,{target:p.target, server_build:false, plugins:[], replace:[],
-    pins:{[x.file]:key}, backup:$("#optBackup").checked}));
+    </select>`;
 }
 async function rollback(job, mcChanged){
   let force=false;
