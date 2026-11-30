@@ -4,9 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Craftsmith</title>
+<script>
+// apply the saved theme before first paint (auto = follow the system)
+try{ const t = localStorage.getItem("craftsmith-theme"); if(t==="light"||t==="dark") document.documentElement.dataset.theme = t; }catch(e){}
+</script>
 <style>
-:root{--bg:#f6f7f9;--card:#fff;--fg:#1d2330;--mut:#667085;--line:#e3e6eb;--acc:#2f6fdf;--ok:#1a7f4b;--warn:#a15c00;--bad:#c22f2f;--chip:#eef1f5}
-@media (prefers-color-scheme:dark){:root{--bg:#14171c;--card:#1c2027;--fg:#e6e9ef;--mut:#98a1b2;--line:#2c323c;--acc:#6b9cff;--ok:#4cc38a;--warn:#e3a33b;--bad:#f06b6b;--chip:#262b34}}
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1d2330;--mut:#667085;--line:#e3e6eb;--acc:#2f6fdf;--ok:#1a7f4b;--warn:#a15c00;--bad:#c22f2f;--chip:#eef1f5;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#14171c;--card:#1c2027;--fg:#e6e9ef;--mut:#98a1b2;--line:#2c323c;--acc:#6b9cff;--ok:#4cc38a;--warn:#e3a33b;--bad:#f06b6b;--chip:#262b34;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#14171c;--card:#1c2027;--fg:#e6e9ef;--mut:#98a1b2;--line:#2c323c;--acc:#6b9cff;--ok:#4cc38a;--warn:#e3a33b;--bad:#f06b6b;--chip:#262b34;color-scheme:dark}
 *{box-sizing:border-box}
 body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg)}
 header{display:flex;align-items:center;gap:12px;padding:12px 20px;border-bottom:1px solid var(--line);background:var(--card);position:sticky;top:0;z-index:5}
@@ -59,6 +64,8 @@ select.vsel.picked{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
   <h1>⚒ Craftsmith</h1><span id="ver" class="mut small"></span>
   <span class="sp"></span>
   <span id="last" class="mut small"></span>
+  <label class="mut small" title="Colour theme">Theme <select id="themeSel" onchange="setTheme(this.value)">
+    <option value="auto">Auto</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
   <button id="checkBtn" onclick="checkNow()">Check now</button>
 </header>
 <main>
@@ -78,6 +85,12 @@ select.vsel.picked{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
 
 <script>
 const $ = s => document.querySelector(s);
+function setTheme(t){
+  if(t==="light"||t==="dark") document.documentElement.dataset.theme = t;
+  else delete document.documentElement.dataset.theme;
+  try{ t==="light"||t==="dark" ? localStorage.setItem("craftsmith-theme", t) : localStorage.removeItem("craftsmith-theme"); }catch(e){}
+}
+$("#themeSel").value = document.documentElement.dataset.theme || "auto";
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const ago = t => { if(!t) return "never"; const s=(Date.now()/1000-t); return s<90?"just now":s<5400?Math.round(s/60)+" min ago":s<172800?Math.round(s/3600)+" h ago":Math.round(s/86400)+" d ago"; };
 async function api(path, body){
