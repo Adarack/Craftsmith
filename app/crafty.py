@@ -198,6 +198,9 @@ def run_backup(sid, log=print, progress=None):
             break
         except OSError:
             continue
+    # Crafty keeps a config's last status ("Failed" + message) until its next failure, so only a
+    # status that changed after this backup started counts
+    stale = backup_status(sid, bid)
     log(f"Running Crafty backup '{conf.get('backup_name')}'")
     action(sid, "backup_server", bid)
     t0 = time.time()
@@ -205,7 +208,7 @@ def run_backup(sid, log=print, progress=None):
     while time.time() - t0 < config.BACKUP_TIMEOUT:
         time.sleep(5)
         st = backup_status(sid, bid)
-        if st.get("status") == "Failed":
+        if st.get("status") == "Failed" and st != stale:
             raise CraftyError(f"Crafty's backup failed: {st.get('message', '')}")
         added = sorted(str(f) for f in backup_files(sid, bid) if str(f) not in before)
         if not added:

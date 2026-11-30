@@ -207,6 +207,47 @@ class TestCountdown(WithWorld):
         self.assertEqual(sent[0], (SID, "alert Restarting in 6 seconds"))
 
 
+class TestBackupWait(unittest.TestCase):
+    """run_backup waits for the new zip; a failure left over from an earlier run doesn't count."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(dir=TMP)
+        self.saved = {n: getattr(crafty, n) for n in ("pick_backup", "backup_files", "backup_status", "action")}
+        self.saved_time = crafty.time
+        self.files = []
+        self.status = {"status": "Failed", "message": "Permission denied: old.zip"}
+        crafty.pick_backup = lambda sid, log=None, create=True: {"backup_id": "b1", "backup_name": "Craftsmith",
+                                                                "backup_location": self.dir, "backup_type": "zip_vault"}
+        crafty.backup_files = lambda sid, bid: list(self.files)
+        crafty.backup_status = lambda sid, bid: dict(self.status)
+        os.makedirs(os.path.join(self.dir, "b1"))
+
+        def action(sid, name, bid=None):
+            z = os.path.join(self.dir, "b1", "new.zip")
+            with zipfile.ZipFile(z, "w") as f:
+                f.writestr("world/level.dat", "x")
+            self.files.append(z)
+        crafty.action = action
+        clock = FakeClock()
+        crafty.time = clock
+
+    def tearDown(self):
+        for n, v in self.saved.items():
+            setattr(crafty, n, v)
+        crafty.time = self.saved_time
+
+    def test_ignores_a_stale_failure(self):
+        bid, name = crafty.run_backup(SID, lambda m: None)
+        self.assertEqual((bid, name), ("b1", "new.zip"))
+
+    def test_reports_a_new_failure(self):
+        def fail(sid, name, bid=None):
+            self.status = {"status": "Failed", "message": "Permission denied: new.zip"}
+        crafty.action = fail
+        with self.assertRaisesRegex(crafty.CraftyError, "new.zip"):
+            crafty.run_backup(SID, lambda m: None)
+
+
 class TestPurge(WithWorld):
     def test_delete_removed_addon_and_archive_its_folder(self):
         jobs.disable_plugin(self.w.server, "A-1.0.jar")
