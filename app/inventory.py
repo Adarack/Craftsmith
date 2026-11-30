@@ -187,6 +187,13 @@ LOG_PATTERNS = [
     (re.compile(r"Encountered an unexpected exception"), "exception"),
 ]
 DONE = re.compile(r"\]: Done \(([\d.,]+)s\)!|\bDone \(([\d.,]+)s\)!")
+# any other ERROR line: Paper's "[12:00:00] [Server thread/ERROR]: [Plugin] msg" or a console "[12:00:00 ERROR]: msg"
+ERROR_LINE = re.compile(r"(?:/| )ERROR\]:\s*(?:\[([^\]]+)\]\s*)?(.*)$")
+
+
+def issue_key(i):
+    """Identity of an issue across starts: kind + subject with numbers masked."""
+    return i["kind"] + "|" + re.sub(r"\d+", "#", (i.get("subject") or "").lower())
 
 
 def log_health(server_dir, since=None, lines=None):
@@ -221,6 +228,12 @@ def log_health(server_dir, since=None, lines=None):
                                       "line": line.strip()[:400]})
                 break
         else:
+            m = ERROR_LINE.search(line)
+            if m:
+                tag, msg = m.group(1), m.group(2).strip()
+                res["issues"].append({"kind": "error", "subject": (f"{tag}: {msg}" if tag else msg)[:160],
+                                      "line": line.strip()[:400]})
+                continue
             if not res["issues"]:
                 continue
             last = res["issues"][-1]
@@ -230,4 +243,6 @@ def log_health(server_dir, since=None, lines=None):
             # otherwise the exception line right after the failure
             elif "cause" not in last and not line.startswith(("[", " ", "\t")) and re.match(r"^[\w.$]+(Exception|Error)\b", line):
                 last["cause"] = line.strip()[:300]
+    for i in res["issues"]:
+        i["key"] = issue_key(i)
     return res

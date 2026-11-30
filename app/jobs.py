@@ -121,7 +121,7 @@ def _watch_start(sdir, started_at, log, timeout=None, tick=None):
 
 def _known_issues(sdir):
     """Issues the previous start already logged, so a job isn't blamed for them."""
-    return {(i["kind"], (i.get("subject") or "").lower()) for i in inventory.log_health(sdir)["issues"]}
+    return {i["key"] for i in inventory.log_health(sdir)["issues"]}
 
 
 def _start_and_check(sid, sdir, log, changed_names=(), known=None, prog=None, expected=None):
@@ -136,7 +136,7 @@ def _start_and_check(sid, sdir, log, changed_names=(), known=None, prog=None, ex
         log(f"  log: {i['kind']} {i['subject']}" + (f" — {i['cause']}" if i.get("cause") else ""))
     changed = {n.lower() for n in changed_names}
     ours = [i for i in issues if any(c and c in (i.get("subject") or "").lower() for c in changed)]
-    new = [i for i in issues if (i["kind"], (i.get("subject") or "").lower()) not in known]
+    new = [i for i in issues if i["key"] not in known]
     if issues and not new:
         log("No new errors (the ones above were there before)")
     status = "done"
