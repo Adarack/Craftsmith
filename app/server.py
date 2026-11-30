@@ -7,6 +7,7 @@ import config, crafty, jobs, net, planner, sources, store
 HERE = os.path.dirname(os.path.abspath(__file__))
 _plans = {}  # (sid, target) -> (time, plan)
 _plans_lock = threading.Lock()
+_summary_lock = threading.Lock()
 PLAN_TTL = 600
 
 
@@ -25,9 +26,13 @@ def cached_plan(sid, target=None, refresh=False):
         hit = _plans.get(key)
     if hit and not refresh and time.time() - hit[0] < PLAN_TTL and not store.active_job(sid):
         return hit[1]
+    busy = store.active_job(sid)
     p = planner.plan(get_server(sid), target)
-    with _plans_lock:
-        _plans[key] = (time.time(), p)
+    if not busy:  # a plan made mid-job (before the swap) would be stale once the job ends
+        with _plans_lock:
+            _plans[key] = (time.time(), p)
+        if not target:
+            save_summary(sid, summarize(p))
     return p
 
 
@@ -35,6 +40,27 @@ def forget(sid):
     with _plans_lock:
         for k in [k for k in _plans if k[0] == sid]:
             _plans.pop(k, None)
+
+
+def save_summary(sid, entry):
+    """Update one server's row in the server list."""
+    with _summary_lock:
+        s = store.kv_get("summary", {})
+        s[sid] = entry
+        store.kv_set("summary", s)
+
+
+def refresh_server(sid):
+    """Recheck one server after something changed it, so the list and detail aren't stale."""
+    forget(sid)
+    try:
+        cached_plan(sid, None, refresh=True)
+    except Exception:
+        traceback.print_exc()
+
+
+def refresh_later(sid):
+    threading.Thread(target=refresh_server, args=(sid,), daemon=True).start()
 
 
 def summarize(p):
@@ -48,15 +74,24 @@ def summarize(p):
 
 
 def check_all(notify=False):
-    prev = store.kv_get("summary", {})
+    # Discord compares with what the last scheduled check announced, not the live summary: single-server
+    # refreshes keep that current, so an update first seen in the UI would never be announced.
+    # (Before 0.4.1 there was no "notified" record; the summary as it stood is the closest thing.)
+    prev = store.kv_get("notified")
+    if prev is None:
+        prev = store.kv_get("summary", {})
     out = {}
     for s in planner.list_servers():
         try:
             out[s["server_id"]] = summarize(cached_plan(s["server_id"], None, refresh=True))
         except Exception as e:
             out[s["server_id"]] = {"id": s["server_id"], "name": s.get("server_name"), "error": str(e)}
-    store.kv_set("summary", out)
+    with _summary_lock:
+        store.kv_set("summary", out)
     store.kv_set("last_check", time.time())
+    if notify:
+        store.kv_set("notified", {k: {"counts": v.get("counts"), "server_update": v.get("server_update")}
+                                  for k, v in out.items()})
     if notify and config.DISCORD_WEBHOOK_URL:
         lines = []
         for sid, v in out.items():
@@ -231,21 +266,22 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"job": jobs.submit(server, act if act != "backup" else "backup", {"action": act})})
         if sub == "hold":
             store.set_hold(sid, b["name"], bool(b.get("on")), b.get("note", ""))
-            forget(sid)
+            refresh_later(sid)
             return self._send(200, {"ok": True})
         if sub == "disable":
             jobs.disable_plugin(server, b["file"])
-            forget(sid)
+            refresh_later(sid)
             return self._send(200, {"ok": True, "note": "takes effect at the next restart"})
         if sub == "enable":
             jobs.enable_plugin(server, b["file"])
-            forget(sid)
+            refresh_later(sid)
             return self._send(200, {"ok": True, "note": "takes effect at the next restart"})
         raise KeyError(path)
 
 
 def main():
     store.db()
+    jobs.on_finished = refresh_server
     jobs.start_worker()
     threading.Thread(target=scheduler, daemon=True, name="scheduler").start()
     print(f"Craftsmith {config.VERSION} on :{config.PORT} (Crafty: {config.CRAFTY_URL or 'not set'})", flush=True)

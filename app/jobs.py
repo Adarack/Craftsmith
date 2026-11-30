@@ -4,6 +4,7 @@ import json, os, queue, re, shutil, threading, time, zipfile
 import config, crafty, inventory, net, planner, store
 
 _q = queue.Queue()
+on_finished = None  # set by server.py: called with the server id after every job, in its own thread
 
 
 def rollback_dir(sid, jid):
@@ -35,6 +36,8 @@ def worker():
             log(f"FAILED: {e}")
             store.job_progress(jid, 100, "Failed")
             store.job_set(jid, status="failed", finished=time.time(), result={"error": str(e)})
+        if on_finished:
+            threading.Thread(target=on_finished, args=(server["server_id"],), daemon=True).start()
         _q.task_done()
 
 

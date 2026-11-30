@@ -153,6 +153,7 @@ async function select(id, refresh){
     state.plan = await api(`/api/servers/${id}?${q}`);
     render();
     loadJobs();
+    loadServers();  // loading a plan updates this server's row in the list
   }catch(e){ $("#detail").innerHTML = `<div class="card bad">${esc(e.message)}</div>`; }
 }
 function msgs(list, cls){ return list&&list.length?`<ul class="msgs ${cls}">${list.map(m=>`<li>${esc(m)}</li>`).join("")}</ul>`:""; }
@@ -347,7 +348,11 @@ async function showJob(id){
   if(!$("#dlg").open) $("#dlg").showModal();
   const pre = $("#dlgBody pre"); pre.scrollTop = pre.scrollHeight;
   if(["queued","running"].includes(j.status)) jobTimer = setTimeout(()=>{ if($("#dlg").open) showJob(id); }, 2500);
-  else { loadServers(); if(state.plan && state.plan.id===j.server_id) loadJobs(); }
+  else {
+    loadServers(); if(state.plan && state.plan.id===j.server_id) loadJobs();
+    // Craftsmith rechecks the server in the background after a job; pick that up
+    [6000, 20000].forEach(t => setTimeout(loadServers, t));
+  }
 }
 function closeDlg(){ clearTimeout(jobTimer); $("#dlg").close(); if(state.plan) select(state.plan.id); }
 async function readiness(){
