@@ -63,6 +63,12 @@ def _identify(sid, sdir, plugs):
             p["source"], p["ref"], p["how"] = pp_name[n] + ("PluginPortal (by name)",)
         else:
             p["source"], p["ref"], p["how"] = None, None, None
+        p["store"] = sources.store_page(p["source"], p["ref"])
+        p["store_name"] = sources.STORE_NAMES.get(p["source"])
+        site = (p.get("website") or "").strip()
+        if not p["store"] and site:
+            p["store"] = site if re.match(r"https?://", site, re.I) else "https://" + site
+            p["store_name"] = "Website"
     return plugs
 
 
@@ -94,12 +100,21 @@ def overview(s):
     return o
 
 
+VERSION_CHOICES = 5
+
+
 def _lookup(p, kind, mc):
+    """(newest candidate, error, the newest few versions to pick from)."""
+    cur = p.get("modrinth_version_id") if p["source"] == "modrinth" and sources.split_channel(p["ref"])[0] == p.get("modrinth_project") else None
     try:
-        cur = p.get("modrinth_version_id") if p["source"] == "modrinth" and sources.split_channel(p["ref"])[0] == p.get("modrinth_project") else None
-        return sources.latest(p["source"], p["ref"], kind, mc, cur), None
+        cand = sources.latest(p["source"], p["ref"], kind, mc, cur)
     except Exception as e:
-        return None, str(e)
+        return None, str(e), []
+    try:
+        opts = sources.versions(p["source"], p["ref"], kind, mc, cur, VERSION_CHOICES)
+    except Exception:
+        opts = [dict(cand, key=cand.get("key") or cand["version"], mc_ok=None)] if cand else []
+    return cand, None, opts
 
 
 def _is_current(p, cand):
@@ -171,17 +186,18 @@ def plan(s, target=None):
     # plugins
     mc = None if proxy else target
     holds = o["holds"]
-    todo = [p for p in o["plugins"] if p.get("source") and p["name"].lower() not in holds]
+    todo = [p for p in o["plugins"] if p.get("source")]  # held ones too, for their version list
     with ThreadPoolExecutor(8) as ex:
         results = dict(zip([p["file"] for p in todo], ex.map(lambda p: _lookup(p, kind, mc), todo)))
     for p in o["plugins"]:
+        cand, err, opts = results.get(p["file"], (None, None, []))
+        p["options"] = [dict(v, installed=_is_current(p, v)) for v in opts if v.get("url")]
         if p["name"].lower() in holds:
             p["status"] = "held"
             continue
         if not p.get("source"):
             p["status"] = "unknown"
             continue
-        cand, err = results.get(p["file"], (None, None))
         p["candidate"] = cand
         if err:
             p["status"], p["error"] = "error", err

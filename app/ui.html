@@ -194,15 +194,15 @@ function render(){
 
   <div class="card">
     <h2>Plugins <span class="mut small">for Minecraft ${esc(proxy?"(proxy)":p.target)}</span></h2>
-    <table><thead><tr><th></th><th>Plugin</th><th>Installed</th><th>Source</th><th>Status</th><th>Available</th><th></th></tr></thead><tbody>
-    ${p.plugins.map(x=>{
+    <table><thead><tr><th></th><th>Plugin</th><th>Installed</th><th>Source</th><th>Status</th><th>Available</th><th>Install version</th><th></th></tr></thead><tbody>
+    ${p.plugins.map((x,i)=>{
       let st = STATUS[x.status]||[x.status,""]; const c = x.candidate||{};
       if(x.status==="no_compatible" && !p.mc_change) st = ["not tagged for "+p.target,"warn"];
       const held = x.status==="held";
       return `<tr>
         <td>${x.replacement?`<input type="checkbox" class="rchk" value="${esc(x.file)}" checked title="Replace with the official file">`
           :x.status==="update"?`<input type="checkbox" class="pchk" value="${esc(x.file)}" checked>`:""}</td>
-        <td><b>${esc(x.name)}</b>${x.repackaged?` <span class="pill warn" title="PluginPortal's renamed copy">PP</span>`:""}<div class="mut small">${esc(x.file)}</div>
+        <td><b>${esc(x.name)}</b>${x.store?` <a class="small" href="${esc(x.store)}" target="_blank" rel="noopener" title="Open its ${esc(x.store_name||"store")} page">${esc(x.store_name||"page")} ↗</a>`:""}${x.repackaged?` <span class="pill warn" title="PluginPortal's renamed copy">PP</span>`:""}<div class="mut small">${esc(x.file)}</div>
           ${x.depend&&x.depend.length?`<div class="mut small">needs ${esc(x.depend.join(", "))}</div>`:""}</td>
         <td class="v">${esc(x.version)}</td>
         <td class="small" title="${esc(x.ref||"")}${x.how?" (found by "+esc(x.how)+")":""}">${x.source?esc(x.source):`<span class="mut">—</span>`}
@@ -212,6 +212,7 @@ function render(){
           ${c.channel&&c.channel!=="release"?`<span class="pill warn">${esc(c.channel)}</span>`:""}
           ${x.replacement?`<div class="small">official: ${esc(x.replacement.filename)}${x.replacement.version!==c.version?" ("+esc(x.replacement.version)+")":""}</div>`:""}
           ${c.compat==="unknown"&&c.version?`<div class="mut small">MC support not declared${c.note?": "+esc(c.note):""}</div>`:""}</td>
+        <td class="small" style="white-space:nowrap">${verPicker(x,i,p,proxy)}</td>
         <td class="small" style="white-space:nowrap"><a href="#" onclick="hold('${esc(x.name)}',${!held});return false">${held?"unhold":"hold"}</a> ·
           <a href="#" class="bad" onclick="disable('${esc(x.file)}');return false">disable</a></td></tr>`;}).join("")}
     </tbody></table>
@@ -268,6 +269,38 @@ async function apply(){
   if(!confirm(`Apply to ${p.name}?\n\n${lines.join("\n")}\n\nThe server ${p.running?"will be stopped and started again":"is stopped and will stay stopped"}.`)) return;
   await run(api(`/api/servers/${p.id}/apply`,{target:p.target, server_build:srv, plugins, replace,
     backup:$("#optBackup").checked, force:!!($("#optForce")&&$("#optForce").checked)}));
+}
+function verLabel(o, p, proxy){
+  const bits = [o.version];
+  if(o.date) bits.push(String(o.date).slice(0,10));
+  if(o.installed) bits.push("installed");
+  if(o.channel && o.channel!=="release") bits.push(o.channel);
+  if(o.mc_ok===false && !proxy) bits.push("not tagged for "+p.target);
+  return bits.join(" · ");
+}
+function verPicker(x, i, p, proxy){
+  const opts = x.options||[];
+  if(!opts.length) return `<span class="mut">—</span>`;
+  const one = opts.length===1 ? ` title="This source only offers its newest version"` : "";
+  return `<div class="row" style="flex-wrap:nowrap"><select id="ver_${i}"${one} style="max-width:230px">
+      <option value="">Pick a version…</option>
+      ${opts.map(o=>`<option value="${esc(o.key)}" ${o.installed?"disabled":""}>${esc(verLabel(o,p,proxy))}</option>`).join("")}
+    </select><button onclick="installVersion(${i})">Install</button></div>`;
+}
+async function installVersion(i){
+  const p = state.plan, x = p.plugins[i], proxy = ["velocity","waterfall","bungeecord"].includes(p.kind);
+  const key = $("#ver_"+i).value;
+  if(!key) return alert("Pick a version first.");
+  const opts = x.options||[], o = opts.find(v=>v.key===key);
+  const at = opts.findIndex(v=>v.installed);
+  const lines = [`${x.name} ${x.version} → ${o.version}`];
+  if(at>=0 && opts.indexOf(o)>at) lines.push("", "This is OLDER than the installed version. Its config may not read settings the newer one wrote.");
+  if(o.mc_ok===false && !proxy) lines.push("", `This version doesn't declare Minecraft ${p.target}. It may refuse to load (check the log afterwards).`);
+  if(o.channel && o.channel!=="release") lines.push("", `This is a ${o.channel} build.`);
+  if(at<0 || opts.indexOf(o)>0) lines.push("", "Craftsmith will keep offering the newest version. Hold the plugin to stay on this one.");
+  if(!confirm(`Install on ${p.name}?\n\n${lines.join("\n")}\n\n${$("#optBackup").checked?"A Crafty backup runs first. ":""}The server ${p.running?"will be stopped and started again":"is stopped and will stay stopped"}.`)) return;
+  await run(api(`/api/servers/${p.id}/apply`,{target:p.target, server_build:false, plugins:[], replace:[],
+    pins:{[x.file]:key}, backup:$("#optBackup").checked}));
 }
 async function rollback(job, mcChanged){
   let force=false;

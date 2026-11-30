@@ -72,13 +72,14 @@ def read_descriptor(path):
                         j = json.loads(text)
                         deps = j.get("dependencies") or []
                         return {"name": j.get("name") or j.get("id"), "id": j.get("id"), "version": str(j.get("version", "")),
-                                "descriptor": d, "depend": [x["id"] for x in deps if not x.get("optional")],
+                                "descriptor": d, "website": str(j.get("url") or ""), "depend": [x["id"] for x in deps if not x.get("optional")],
                                 "softdepend": [x["id"] for x in deps if x.get("optional")]}
                     y = _yaml_top(text)
                     dep, soft = y.get("depend") or [], y.get("softdepend") or []
                     if d == "paper-plugin.yml":
                         dep, soft = _paper_deps(text)
                     return {"name": str(y.get("name") or ""), "version": str(y.get("version") or ""), "descriptor": d,
+                            "website": str(y.get("website") or ""),
                             "depend": dep if isinstance(dep, list) else [dep],
                             "softdepend": soft if isinstance(soft, list) else [soft]}
     except (zipfile.BadZipFile, OSError, ValueError, KeyError):
@@ -143,7 +144,7 @@ def plugins(server_dir):
         out.append({"file": fn, "name": desc.get("name") or fn[:-4], "version": desc.get("version", ""),
                     "descriptor": desc.get("descriptor"), "depend": desc.get("depend", []),
                     "softdepend": desc.get("softdepend", []), "size": st.st_size, "mtime": st.st_mtime,
-                    "hashes": hashes(p), "valid": bool(desc)})
+                    "website": desc.get("website", ""), "hashes": hashes(p), "valid": bool(desc)})
     return out
 
 

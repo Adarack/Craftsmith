@@ -4,8 +4,12 @@ Every plugin lookup returns a dict:
   {"version": str, "url": str, "filename": str, "hashes": {...}, "compat": "declared"|"unknown",
    "channel": "release"|"beta"|"alpha", "page": str, "note": str}
 or None when the source has no version for that Minecraft version / loader.
+
+versions() lists the newest few versions of a plugin (to install a specific one). Each entry is the
+same dict plus "key" (what identifies it in an apply request), "date" and "mc_ok" (True/False whether
+it declares the target Minecraft version, None when the source doesn't say).
 """
-import re
+import re, urllib.parse
 
 import config, net
 
@@ -122,13 +126,19 @@ def modrinth_project(pid):
 RANK = {"release": 0, "beta": 1, "alpha": 2}
 
 
-def _modrinth_pick(versions, current=None, channel=None):
-    """Newest acceptable version, never older than the installed one. Betas are allowed when
-    ALLOW_PRERELEASE is on, the ref asks for them (id@beta), or the installed version is a beta."""
-    allowed, floor = (2 if config.ALLOW_PRERELEASE else RANK.get(channel or "release", 2)), ""
+def _modrinth_allowed(current=None, channel=None):
+    """Highest channel rank to offer. Betas are allowed when ALLOW_PRERELEASE is on, the ref asks
+    for them (id@beta), or the installed version is a beta."""
+    allowed = 2 if config.ALLOW_PRERELEASE else RANK.get(channel or "release", 2)
     if current:
         allowed = max(allowed, RANK.get(current.get("version_type"), 0))
-        floor = current.get("date_published") or ""
+    return allowed
+
+
+def _modrinth_pick(versions, current=None, channel=None):
+    """Newest acceptable version, never older than the installed one."""
+    allowed = _modrinth_allowed(current, channel)
+    floor = (current or {}).get("date_published") or ""
     for v in versions:  # API returns newest first
         if RANK.get(v.get("version_type"), 2) <= allowed and (v.get("date_published") or "") >= floor:
             return v
@@ -148,7 +158,7 @@ def _modrinth_info(pid, v):
             "hashes": {k: f["hashes"][k] for k in ("sha1", "sha512") if k in f["hashes"]},
             "compat": "declared", "channel": v.get("version_type"),
             "page": f"https://modrinth.com/plugin/{pid}/version/{v['id']}",
-            "game_versions": v.get("game_versions", [])}
+            "game_versions": v.get("game_versions", []), "key": v["id"], "date": v.get("date_published")}
 
 
 def modrinth_version_file(vid):
@@ -165,6 +175,33 @@ def modrinth_latest(ref, kind, mc=None, current_id=None):
     vs = net.get_json(f"{MODRINTH}/project/{pid}/version?" + net.qs(**params), TTL) or []
     v = _modrinth_pick(vs, modrinth_version(current_id) if current_id else None, channel)
     return _modrinth_info(pid, v) if v else None
+
+
+def modrinth_versions(ref, kind, mc=None, current_id=None, n=5):
+    """The newest n versions for this loader, whatever Minecraft versions they declare."""
+    pid, channel = split_channel(ref)
+    vs = net.get_json(f"{MODRINTH}/project/{pid}/version?" + net.qs(loaders=LOADERS.get(kind, LOADERS["paper"])), TTL) or []
+    allowed = _modrinth_allowed(modrinth_version(current_id) if current_id else None, channel)
+    prefs = LOADERS.get(kind, LOADERS["paper"])
+    lrank = lambda v: min((prefs.index(l) for l in v.get("loaders", []) if l in prefs), default=len(prefs))
+    best, order = {}, []  # some projects publish one version per loader under the same number
+    for v in vs:
+        if RANK.get(v.get("version_type"), 2) > allowed:
+            continue
+        num = v["version_number"]
+        if num not in best:
+            if len(order) >= n:
+                break
+            best[num] = v
+            order.append(num)
+        elif lrank(v) < lrank(best[num]):
+            best[num] = v
+    out = []
+    for num in order:
+        i = _modrinth_info(pid, best[num])
+        i["mc_ok"] = None if (not mc or kind in PROXIES) else mc in best[num].get("game_versions", [])
+        out.append(i)
+    return out
 
 
 # ---------------------------------------------------------------- Hangar
@@ -184,29 +221,38 @@ def _hangar_matches(mc, declared):
     return False
 
 
-def hangar_latest(ref, kind, mc=None):
+def _hangar_list(ref, kind, mc=None):
+    """Downloadable versions on the allowed channels, newest first, with mc_ok set."""
     slug, channel = split_channel(ref)
     ok_channels = {"release"} | ({channel} if channel else set())
     plat = HANGAR_PLATFORM.get(kind, "PAPER")
     d = net.get_json(f"{HANGAR}/projects/{slug}/versions?" + net.qs(limit=25, offset=0, platform=plat), TTL) or {}
+    out = []
     for v in sorted(d.get("result", []), key=lambda v: v.get("createdAt") or "", reverse=True):
         chan = ((v.get("channel") or {}).get("name") or "Release").lower()
         if not config.ALLOW_PRERELEASE and chan not in ok_channels:
             continue
         declared = (v.get("platformDependencies") or {}).get(plat, [])
-        if mc and kind not in PROXIES and declared and not _hangar_matches(mc, declared):
-            continue
         dl = (v.get("downloads") or {}).get(plat) or {}
         url = dl.get("downloadUrl") or dl.get("externalUrl")
         if not url:
             continue
         fi = dl.get("fileInfo") or {}
-        return {"version": v["name"], "url": url, "filename": fi.get("name") or f"{slug}-{v['name']}.jar",
-                "hashes": {"sha256": fi.get("sha256Hash")} if fi.get("sha256Hash") else {},
-                "compat": "declared" if declared else "unknown", "channel": chan,
-                "page": f"https://hangar.papermc.io/{slug}",
-                "external": not dl.get("downloadUrl")}
-    return None
+        out.append({"version": v["name"], "url": url, "filename": fi.get("name") or f"{slug}-{v['name']}.jar",
+                    "hashes": {"sha256": fi.get("sha256Hash")} if fi.get("sha256Hash") else {},
+                    "compat": "declared" if declared else "unknown", "channel": chan,
+                    "page": f"https://hangar.papermc.io/{slug}",
+                    "external": not dl.get("downloadUrl"), "key": v["name"], "date": v.get("createdAt"),
+                    "mc_ok": None if (not mc or kind in PROXIES or not declared) else _hangar_matches(mc, declared)})
+    return out
+
+
+def hangar_latest(ref, kind, mc=None):
+    return next((i for i in _hangar_list(ref, kind, mc) if i["mc_ok"] is not False), None)
+
+
+def hangar_versions(ref, kind, mc=None, current_id=None, n=5):
+    return _hangar_list(ref, kind, mc)[:n]
 
 
 # ---------------------------------------------------------------- SpigotMC via Spiget
@@ -229,6 +275,29 @@ def spigot_latest(rid, kind=None, mc=None):
 GEYSER_PLATFORM = {"velocity": "velocity", "waterfall": "bungeecord", "bungeecord": "bungeecord"}
 
 
+def geyser_versions(project, kind, mc=None, current_id=None, n=5):
+    """The newest n builds of the project's newest version."""
+    vers = (net.get_json(f"{GEYSER}/{project}", TTL) or {}).get("versions") or []
+    if not vers:
+        return []
+    ver = max(vers, key=mc_tuple)
+    d = net.get_json(f"{GEYSER}/{project}/versions/{ver}/builds", TTL) or {}
+    plat = GEYSER_PLATFORM.get(kind, "spigot")
+    out = []
+    for b in sorted(d.get("builds") or [], key=lambda b: b["build"], reverse=True):
+        dl = (b.get("downloads") or {}).get(plat)
+        if not dl:
+            continue
+        out.append({"version": f"{ver} (b{b['build']})", "build": b["build"],
+                    "url": f"{GEYSER}/{project}/versions/{ver}/builds/{b['build']}/downloads/{plat}",
+                    "filename": dl.get("name"), "hashes": {"sha256": dl.get("sha256")} if dl.get("sha256") else {},
+                    "compat": "unknown", "channel": "release", "page": f"https://geysermc.org/download?project={project}",
+                    "key": f"b{b['build']}", "date": b.get("time"), "mc_ok": None})
+        if len(out) >= n:
+            break
+    return out
+
+
 def geyser_latest(project, kind, mc=None):
     b = net.get_json(f"{GEYSER}/{project}/versions/latest/builds/latest", TTL)
     plat = GEYSER_PLATFORM.get(kind, "spigot")
@@ -244,24 +313,34 @@ def geyser_latest(project, kind, mc=None):
 
 # ---------------------------------------------------------------- GitHub releases
 
-def github_latest(ref, kind=None, mc=None):
+def _github_list(ref):
     """ref = 'owner/repo' or 'owner/repo:regex' (regex picks the asset, default first .jar)."""
     repo, _, rx = ref.partition(":")
     h = {"Authorization": "Bearer " + config.GITHUB_TOKEN} if config.GITHUB_TOKEN else None
     rels = net.get_json(f"https://api.github.com/repos/{repo}/releases?per_page=10", TTL, h) or []
     pat = re.compile(rx or r"\.jar$", re.I)
+    out = []
     for r in rels:
         if r.get("draft") or (r.get("prerelease") and not config.ALLOW_PRERELEASE):
             continue
-        for a in r.get("assets", []):
-            if pat.search(a["name"]):
-                dig = (a.get("digest") or "")
-                return {"version": r.get("tag_name") or r.get("name"), "url": a["browser_download_url"],
-                        "filename": a["name"],
+        a = next((a for a in r.get("assets", []) if pat.search(a["name"])), None)
+        if a:
+            dig = (a.get("digest") or "")
+            ver = r.get("tag_name") or r.get("name")
+            out.append({"version": ver, "url": a["browser_download_url"], "filename": a["name"],
                         "hashes": {"sha256": dig.split(":", 1)[1]} if dig.startswith("sha256:") else {},
                         "compat": "unknown", "channel": "beta" if r.get("prerelease") else "release",
-                        "page": r.get("html_url")}
-    return None
+                        "page": r.get("html_url"), "key": ver, "date": r.get("published_at"), "mc_ok": None})
+    return out
+
+
+def github_latest(ref, kind=None, mc=None):
+    rels = _github_list(ref)
+    return rels[0] if rels else None
+
+
+def github_versions(ref, kind=None, mc=None, current_id=None, n=5):
+    return _github_list(ref)[:n]
 
 
 # ---------------------------------------------------------------- LuckPerms (luckperms.net)
@@ -304,6 +383,37 @@ KNOWN = {
 }
 
 
+STORE_NAMES = {"modrinth": "Modrinth", "hangar": "Hangar", "spigot": "SpigotMC", "geyser": "GeyserMC",
+               "github": "GitHub", "luckperms": "luckperms.net"}
+
+
+def _hangar_page(slug):
+    """Hangar pages live at /<owner>/<slug>; ask the API for the owner (cached a day)."""
+    try:
+        ns = (net.get_json(f"{HANGAR}/projects/{urllib.parse.quote(slug)}", TTL * 24) or {}).get("namespace") or {}
+        if ns.get("owner") and ns.get("slug"):
+            return f"https://hangar.papermc.io/{urllib.parse.quote(ns['owner'])}/{urllib.parse.quote(ns['slug'])}"
+    except Exception:
+        pass
+    return f"https://hangar.papermc.io/{urllib.parse.quote(slug)}"
+
+
+def store_page(source, ref):
+    """The plugin's page on its source."""
+    r = split_channel(ref)[0]
+    if not source or not r:
+        return None
+    if source == "hangar":
+        return _hangar_page(r)
+    if source == "github":
+        return "https://github.com/" + urllib.parse.quote(r.partition(":")[0], safe="/")
+    q = urllib.parse.quote(r, safe="")
+    return {"modrinth": f"https://modrinth.com/plugin/{q}",
+            "spigot": f"https://www.spigotmc.org/resources/{q}/",
+            "geyser": f"https://geysermc.org/download/?project={q}",
+            "luckperms": "https://luckperms.net/download"}.get(source)
+
+
 def latest(source, ref, kind, mc, current_id=None):
     fn = SOURCES.get(source)
     if not fn:
@@ -311,3 +421,22 @@ def latest(source, ref, kind, mc, current_id=None):
     if source == "modrinth":
         return fn(ref, kind, mc, current_id)
     return fn(ref, kind, mc)
+
+
+# Sources that can list past versions. SpigotMC (Spiget only serves the newest file; older ones
+# redirect to spigotmc.org, which blocks automated downloads) and luckperms.net (newest build only)
+# offer just their latest.
+VERSION_LISTS = {
+    "modrinth": modrinth_versions,
+    "hangar": hangar_versions,
+    "geyser": geyser_versions,
+    "github": github_versions,
+}
+
+
+def versions(source, ref, kind, mc, current_id=None, n=5):
+    fn = VERSION_LISTS.get(source)
+    if fn:
+        return fn(ref, kind, mc, current_id, n)
+    c = latest(source, ref, kind, mc, current_id)
+    return [dict(c, key=c["version"], mc_ok=None)] if c else []

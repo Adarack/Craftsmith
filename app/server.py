@@ -206,9 +206,13 @@ class H(BaseHTTPRequestHandler):
         b = self._body()
         server = get_server(sid)
         if sub == "apply":
+            pins = b.get("pins") or {}
+            if not isinstance(pins, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in pins.items()):
+                raise ValueError("pins must map plugin file -> version key")
             forget(sid)
             jid = jobs.submit(server, "apply", {"target": b.get("target"), "server_build": bool(b.get("server_build")),
                                                 "plugins": list(b.get("plugins") or []), "replace": list(b.get("replace") or []),
+                                                "pins": pins,
                                                 "force": bool(b.get("force")),
                                                 "backup": b.get("backup", True) is not False,
                                                 "start_after": b.get("start_after", "auto")})

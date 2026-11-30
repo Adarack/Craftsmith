@@ -154,8 +154,23 @@ def _plugin_name_in(path):
 
 # ---------------------------------------------------------------- apply
 
+def _install_name(x, c):
+    """File name to install candidate c of plugin x under."""
+    new = os.path.basename(c.get("filename") or "")
+    if x.get("repackaged"):
+        # swap PluginPortal's "[PP] Name (SOURCE).jar" for the official file name
+        return new if new.lower().endswith(".jar") else re.sub(r"[^\w.+-]", "", x["name"]) + ".jar"
+    # a file named after its version (Chunky-Paper-1.5.66.jar) takes the new file's name
+    name = x["file"]
+    ver = re.split(r"[\s+(]", (x.get("version") or "").lstrip("vV"))[0]
+    if ver and len(ver) >= 3 and ver in name and new.lower().endswith(".jar"):
+        name = new
+    return name
+
+
 def _apply(jid, server, req, log):
-    """req: {target, server_build (bool), plugins: [file...], force: bool, backup: bool, start_after: 'auto'|bool}"""
+    """req: {target, server_build (bool), plugins: [file...], replace: [file...], pins: {file: version key},
+    force: bool, backup: bool, start_after: 'auto'|bool}. A pin installs that exact version (newer or older)."""
     sid = server["server_id"]
     sdir = planner.server_dir(server)
     log(f"Planning against {req.get('target') or 'current version'}")
@@ -169,24 +184,25 @@ def _apply(jid, server, req, log):
 
     want = set(req.get("plugins") or [])
     swap = set(req.get("replace") or [])  # repackaged files to swap for the official file + name
+    pins = dict(req.get("pins") or {})  # file -> version key from the plugin's options
+    missing = set(pins) - {x["file"] for x in p["plugins"]}
+    if missing:
+        raise RuntimeError("not installed any more: " + ", ".join(sorted(missing)))
     items = []  # (plugin, candidate, file name to install as)
     for x in p["plugins"]:
-        if x["file"] in swap:
+        if x["file"] in pins:
+            key = pins[x["file"]]
+            c = next((o for o in x.get("options") or [] if o.get("key") == key), None)
+            if not c or not c.get("url"):
+                raise RuntimeError(f"{x['name']}: version {key} isn't offered for download any more")
+            items.append((x, c, _install_name(x, c)))
+        elif x["file"] in swap:
             c = x.get("replacement")
             if not c or not c.get("url"):
                 raise RuntimeError(f"{x['name']}: no official download found to replace {x['file']} with")
-            name = os.path.basename(c.get("filename") or "")
-            if not name.lower().endswith(".jar"):
-                name = re.sub(r"[^\w.+-]", "", x["name"]) + ".jar"
-            items.append((x, c, name))
+            items.append((x, c, _install_name(x, c)))
         elif x["file"] in want and x.get("status") == "update":
-            c, name = x["candidate"], x["file"]
-            # a file named after its version (Chunky-Paper-1.5.66.jar) takes the new file's name
-            ver = re.split(r"[\s+(]", (x.get("version") or "").lstrip("vV"))[0]
-            new = os.path.basename(c.get("filename") or "")
-            if ver and len(ver) >= 3 and ver in name and new.lower().endswith(".jar"):
-                name = new
-            items.append((x, c, name))
+            items.append((x, x["candidate"], _install_name(x, x["candidate"])))
     names = [n for _, _, n in items]
     if len(set(n.lower() for n in names)) != len(names):
         raise RuntimeError("two plugins would get the same file name: " + ", ".join(names))

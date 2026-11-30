@@ -20,7 +20,8 @@ don't support yet. The world gets upgraded on the first start and can't be downg
   4. PluginPortal's records.
 
   The sources are Modrinth, Hangar, SpigotMC (through Spiget), GeyserMC, luckperms.net and GitHub
-  releases. Add `@beta` or `@snapshot` to a source to follow that channel for one plugin, e.g.
+  releases. Each plugin links to its page there, or to the website in its `plugin.yml` when the
+  source isn't known. Add `@beta` or `@snapshot` to a source to follow that channel for one plugin, e.g.
   `ViaVersion@snapshot`.
 - **Replaces repackaged copies.** PluginPortal saves plugins as `[PP] Name (SOURCE).jar`. Craftsmith can
   swap each one for the official file under its official name: the newest compatible version, or the
@@ -37,6 +38,12 @@ don't support yet. The world gets upgraded on the first start and can't be downg
 - **Applies updates safely.** It downloads the files and checks their hashes, runs a Crafty backup and
   stops the server. Then it swaps the files, keeping the old ones for rollback, starts the server and
   reads `logs/latest.log`. Errors that appear in this start but not the last one are flagged as new.
+- **Installs a specific version.** Each plugin has a dropdown of its five newest versions, with dates and
+  which one is installed. Pick one and click *Install* to go up or down to it; it runs as a normal job
+  (backup, swap, start, log check, rollback). Versions that don't declare the target Minecraft version
+  are marked, and the confirmation warns about downgrades. Modrinth, Hangar, GitHub and GeyserMC list
+  past versions. SpigotMC and luckperms.net only offer their newest file. Craftsmith keeps offering the
+  newest compatible version afterwards, so hold the plugin to stay on an older one.
 - **Undoes changes.** You can roll back a job's files or restore the Crafty backup taken before it. If a
   job changed the Minecraft version, Craftsmith warns that rolling back files can't undo the world
   upgrade.
