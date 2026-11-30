@@ -109,7 +109,7 @@ async function api(path, body){
   return j;
 }
 let state = {servers:[], sel:null, plan:null, target:null,
-  addons:{q:"", source:"all", res:null, loading:false, error:null, sid:null}};
+  addons:{q:"", source:"all", res:null, loading:false, error:null, sid:null, targets:null, followSel:true}};
 const TABS = {updates:"Updates & versions", addons:"Add-ons"};
 state.tab = TABS[location.hash.slice(1)] ? location.hash.slice(1) : "updates";
 function drawTabs(){
@@ -188,10 +188,12 @@ async function select(id, refresh){
   $("#detail").innerHTML = `<div class="card empty">Checking ${esc((state.servers.find(s=>s.id===id)||{}).name||"")}…</div>`;
   try{
     const q = new URLSearchParams(); if(state.target) q.set("target",state.target); if(refresh) q.set("refresh","1");
-    state.plan = await api(`/api/servers/${id}?${q}`);
+    const plan = await api(`/api/servers/${id}?${q}`);
+    if(state.sel!==id) return;  // another server was picked while this one loaded
+    state.plan = plan;
     renderView();
     loadServers();  // loading a plan updates this server's row in the list
-  }catch(e){ $("#detail").innerHTML = `<div class="card bad">${esc(e.message)}</div>`; }
+  }catch(e){ if(state.sel===id) $("#detail").innerHTML = `<div class="card bad">${esc(e.message)}</div>`; }
 }
 function msgs(list, cls){ return list&&list.length?`<ul class="msgs ${cls}">${list.map(m=>`<li>${esc(m)}</li>`).join("")}</ul>`:""; }
 function render(){
@@ -365,18 +367,38 @@ function verPicker(x, i, p, proxy){
 const STORE_NAMES = {modrinth:"Modrinth", hangar:"Hangar", spigot:"SpigotMC", github:"GitHub", geyser:"GeyserMC", luckperms:"luckperms.net"};
 const fmtN = n => n==null ? "" : n>=1e6 ? (n/1e6).toFixed(1).replace(/\.0$/,"")+"M" : n>=1e3 ? (n/1e3).toFixed(1).replace(/\.0$/,"")+"k" : String(n);
 const isProxy = p => ["velocity","waterfall","bungeecord"].includes(p.kind);
+const srvName = id => (state.servers.find(s=>s.id===id)||{}).name || id;
+const srvWhat = s => s.project ? (["velocity","waterfall","bungeecord"].includes(s.project) ? `${s.project} ${s.version||""}` : `${s.project} ${s.mc||""}`) : "";
+// The servers Install / Remove act on. Follows the server picked on the left until you tick others.
+function targets(){
+  const a = state.addons, ids = state.servers.map(s=>s.id);
+  if(!a.targets || !a.targets.length || (a.targets.length===1 && a.targets[0]!==state.plan.id && a.followSel)) {
+    a.targets = [state.plan.id]; a.followSel = true;
+  }
+  a.targets = a.targets.filter(id=>ids.includes(id));
+  return a.targets;
+}
+function toggleTarget(id, on){
+  const a = state.addons, t = new Set(targets());
+  on ? t.add(id) : t.delete(id);
+  a.targets = state.servers.map(s=>s.id).filter(x=>t.has(x));  // keep the list order
+  a.followSel = false;
+  if(!a.targets.length){ a.targets = [state.plan.id]; a.followSel = true; }
+  renderAddons();
+}
 function renderAddons(){
   const p = state.plan, a = state.addons;
   if(p.error){ $("#detail").innerHTML = `<div class="card bad">${esc(p.error)}</div>`; return; }
-  const j = p.jar||{}, proxy = isProxy(p);
-  const what = proxy ? `${j.project||"proxy"} ${j.version||""}` : `${j.project||""} ${j.mc||""}`;
+  const j = p.jar||{}, proxy = isProxy(p), tg = targets();
   $("#detail").innerHTML = `
   <div class="card">
-    <div class="row"><h2 style="margin:0;flex:1"><span class="dot ${p.running?"on":p.running===false?"off":""}"></span>${esc(p.name)}</h2>
-      ${p.job?`<span class="pill warn">${esc(p.job.kind)} ${Math.round(p.job.progress||0)}%</span>`:""}
-      <button onclick="power('restart')" ${p.running?"":"disabled"}>Restart</button>
-      <button onclick="select('${p.id}',true)">Refresh</button></div>
-    <div class="mut small">${esc(what)} · ${p.plugins.length} add-on${p.plugins.length===1?"":"s"} installed</div>
+    <div class="row"><h2 style="margin:0;flex:1">Servers</h2>
+      <a href="#" class="small" onclick="state.addons.targets=state.servers.map(s=>s.id);state.addons.followSel=false;renderAddons();return false">all</a>
+      <a href="#" class="small" onclick="state.addons.targets=[];renderAddons();return false">just ${esc(p.name)}</a></div>
+    <div class="row" style="margin-top:8px;gap:14px">${state.servers.map(s=>`<label class="row" style="gap:6px">
+      <input type="checkbox" ${tg.includes(s.id)?"checked":""} onchange="toggleTarget('${s.id}',this.checked)">
+      <span><span class="dot ${s.running?"on":s.running===false?"off":""}"></span>${esc(s.name)} <span class="mut small">${esc(srvWhat(s))}</span></span></label>`).join("")}</div>
+    <div class="mut small" style="margin-top:6px">Install and Remove act on the ticked servers. Search shows compatibility for ${esc(p.name)}, the server picked on the left.</div>
   </div>
 
   <div class="card">
@@ -392,23 +414,46 @@ function renderAddons(){
     <div id="aresults">${addonResults()}</div>
   </div>
 
-  <div class="card">
-    <h2>Installed add-ons <span class="mut small">${p.plugins.length}</span></h2>
-    <table><thead><tr><th>Add-on</th><th>Version</th><th>From</th><th></th></tr></thead><tbody>
-    ${p.plugins.map((x,i)=>`<tr>
-      <td><b>${esc(x.name)}</b>${x.store?` <a class="small" href="${esc(x.store)}" target="_blank" rel="noopener">${esc(x.store_name||"page")} ↗</a>`:""}<div class="mut small">${esc(x.file)}</div></td>
-      <td class="v">${esc(x.version)}</td>
+  <div class="card" id="ainst"><h2>Installed add-ons</h2><div class="mut">Loading…</div></div>
+  <div id="aremoved"></div>`;
+  loadInstalled();
+  const key = tg.join(",");
+  if(a.q && (a.sid!==p.id || a.tkey!==key)) addonSearch();  // compatibility and "installed" depend on the servers
+}
+async function loadInstalled(){
+  const p = state.plan, tg = targets();
+  let r;
+  try{ r = await api(`/api/addons/installed?servers=${tg.join(",")}`); }
+  catch(e){ if($("#ainst")) $("#ainst").innerHTML = `<h2>Installed add-ons</h2><div class="bad">${esc(e.message)}</div>`; return; }
+  if(state.tab!=="addons" || !state.plan || state.plan.id!==p.id || !$("#ainst")) return;
+  const srvs = r.servers.filter(s=>!s.error);
+  state.addons.inst = srvs;
+  // one row per add-on (by name) across the ticked servers
+  const rows = new Map();
+  srvs.forEach(s=>s.plugins.forEach(x=>{
+    const k = x.name.toLowerCase();
+    if(!rows.has(k)) rows.set(k, {name:x.name, store:x.store, store_name:x.store_name, source:x.source, on:{}});
+    const row = rows.get(k); row.on[s.id] = x; if(!row.store && x.store){ row.store=x.store; row.store_name=x.store_name; }
+  }));
+  const list = [...rows.values()].sort((a,b)=>a.name.localeCompare(b.name));
+  state.addons.rows = list;
+  const many = srvs.length>1;
+  $("#ainst").innerHTML = `<h2>Installed add-ons <span class="mut small">${list.length}${many?` across ${srvs.length} servers`:""}</span></h2>
+    ${r.servers.filter(s=>s.error).map(s=>`<div class="bad small">${esc(srvName(s.id))}: ${esc(s.error)}</div>`).join("")}
+    <div style="overflow-x:auto"><table><thead><tr><th>Add-on</th>${srvs.map(s=>`<th>${many?esc(s.name):"Version"}</th>`).join("")}<th>From</th><th></th></tr></thead><tbody>
+    ${list.map((x,i)=>`<tr>
+      <td><b>${esc(x.name)}</b>${x.store?` <a class="small" href="${esc(x.store)}" target="_blank" rel="noopener">${esc(x.store_name||"page")} ↗</a>`:""}
+        ${many?"":`<div class="mut small">${esc(Object.values(x.on)[0].file)}</div>`}</td>
+      ${srvs.map(s=>`<td class="v" ${x.on[s.id]?`title="${esc(x.on[s.id].file)}"`:""}>${x.on[s.id]?esc(x.on[s.id].version):`<span class="mut">—</span>`}</td>`).join("")}
       <td class="small">${x.source?esc(STORE_NAMES[x.source]||x.source):`<span class="mut">unknown</span>`}</td>
-      <td style="text-align:right"><button class="danger" onclick="removeAddon(${i})">Remove</button></td></tr>`).join("")}
-    </tbody></table>
-    <div class="mut small" style="margin-top:6px">Remove moves the jar out of plugins/ into Craftsmith's data folder, so you can put it back. Its settings folder stays. The server unloads it at the next restart.</div>
-  </div>
-
-  ${p.disabled&&p.disabled.length?`<div class="card"><h2>Removed add-ons</h2>
-    ${p.disabled.map(f=>`<div class="row" style="padding:4px 0"><span class="v" style="flex:1">${esc(f)}</span>
-      <button onclick="enable('${esc(f)}')">Put back</button><button class="danger" onclick="purgeAddon('${esc(f)}')">Delete</button></div>`).join("")}
-    <div class="mut small">Put back takes effect at the next restart. Delete removes the jar for good.</div></div>`:""}`;
-  if(a.q && a.sid && a.sid!==p.id) addonSearch();  // compatibility depends on the server
+      <td style="text-align:right"><button class="danger" onclick="openRemove(${i})">Remove…</button></td></tr>`).join("")}
+    </tbody></table></div>
+    <div class="mut small" style="margin-top:6px">Remove moves the jar out of plugins/ into Craftsmith's data folder, so you can put it back. Its settings folder stays. A server unloads it at its next restart.</div>`;
+  const removed = srvs.filter(s=>s.disabled.length);
+  $("#aremoved").innerHTML = removed.length ? `<div class="card"><h2>Removed add-ons</h2>
+    ${removed.map(s=>s.disabled.map(f=>`<div class="row" style="padding:4px 0"><span class="v" style="flex:1">${esc(f)}${many?` <span class="mut small">· ${esc(s.name)}</span>`:""}</span>
+      <button onclick="enableOn('${s.id}','${esc(f)}')">Put back</button><button class="danger" onclick="purgeAddon('${s.id}','${esc(f)}')">Delete</button></div>`).join("")).join("")}
+    <div class="mut small">Put back takes effect at the next restart. Delete removes the jar for good.</div></div>` : "";
 }
 function compatPill(r, p){
   const j = p.jar||{}, proxy = isProxy(p);
@@ -418,85 +463,162 @@ function compatPill(r, p){
   if(r.mc_ok===false) return `<span class="pill warn">no ${esc(j.mc)} tag</span>`;
   return `<span class="pill" title="${esc(r.mc_note||"")}">MC not declared</span>`;
 }
+function installedPill(r){
+  const on = (r.installed_on||[]).filter(x=>targets().includes(x.id));
+  if(!on.length) return "";
+  const all = on.length===targets().length;
+  const label = targets().length===1 ? "installed" : all ? "installed on all" : "on "+on.map(x=>x.name).join(", ");
+  return `<span class="pill acc" title="${esc(on.map(x=>x.name+": "+x.file).join("\n"))}">${esc(label)}</span>`;
+}
 function addonResults(){
   const a = state.addons, p = state.plan;
   if(a.loading) return `<div class="mut" style="margin-top:12px">Searching…</div>`;
   if(a.error) return `<div class="bad" style="margin-top:12px">${esc(a.error)}</div>`;
   if(!a.res) return "";
+  const tg = targets();
   return a.res.groups.map((g,gi)=>`
     ${a.res.from_url?"":`<h3>${esc(STORE_NAMES[g.source]||g.source)} <span class="small">${g.results.length}</span></h3>`}
     ${g.error?`<div class="bad small">${esc(g.error)}</div>`:!g.results.length?`<div class="mut small">No results.</div>`:""}
-    ${g.results.map((r,ri)=>`<div class="ares">
+    ${g.results.map((r,ri)=>{
+      const onAll = (r.installed_on||[]).filter(x=>tg.includes(x.id)).length===tg.length;
+      return `<div class="ares">
       ${r.icon?`<img class="ic" src="${esc(r.icon)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">`:`<div class="ic"></div>`}
       <div style="flex:1;min-width:0">
         <div class="row" style="gap:6px"><a href="${esc(r.page)}" target="_blank" rel="noopener"><b>${esc(r.title)}</b> ↗</a>
           ${r.author?`<span class="mut small">by ${esc(r.author)}</span>`:""}
           ${a.res.from_url?`<span class="pill">${esc(STORE_NAMES[r.source]||r.source)}</span>`:""}
-          ${compatPill(r,p)} ${r.installed?`<span class="pill acc" title="${esc(r.installed)}">installed</span>`:""}</div>
+          ${compatPill(r,p)} ${installedPill(r)}</div>
         ${r.description?`<div class="mut small desc">${esc(r.description)}</div>`:""}
         <div class="mut small">${[r.downloads!=null?fmtN(r.downloads)+" downloads":"", r.stars!=null?fmtN(r.stars)+" stars":"", r.mc_note||""].filter(Boolean).map(esc).join(" · ")}</div>
       </div>
-      <div style="flex:none">${r.installed?"":!r.platform_ok?"":!r.downloadable
+      <div style="flex:none">${onAll||!r.platform_ok?"":!r.downloadable
         ?`<a class="small" href="${esc(r.page)}" target="_blank" rel="noopener">${esc(r.note||"Get it there")} ↗</a>`
         :`<button onclick="openInstall(${gi},${ri})">Install…</button>`}</div>
-    </div>`).join("")}`).join("");
+    </div>`;}).join("")}`).join("");
 }
 async function addonSearch(){
-  const a = state.addons, p = state.plan;
+  const a = state.addons, p = state.plan, tg = targets();
   if($("#aq")){ a.q = $("#aq").value.trim(); a.source = $("#asrc").value; }
-  if(!a.q){ a.res = null; a.error = null; $("#aresults").innerHTML = ""; return; }
-  a.loading = true; a.error = null; a.sid = p.id;
+  if(!a.q){ a.res = null; a.error = null; if($("#aresults")) $("#aresults").innerHTML = ""; return; }
+  a.loading = true; a.error = null; a.sid = p.id; a.tkey = tg.join(",");
   if($("#aresults")) $("#aresults").innerHTML = addonResults();
   try{
-    a.res = await api(`/api/addons/search?${new URLSearchParams({server:p.id, q:a.q, source:a.source})}`);
+    a.res = await api(`/api/addons/search?${new URLSearchParams({server:p.id, targets:tg.join(","), q:a.q, source:a.source})}`);
   }catch(e){ a.res = null; a.error = e.message; }
   a.loading = false;
   if(state.tab==="addons" && state.plan && state.plan.id===p.id && $("#aresults")) $("#aresults").innerHTML = addonResults();
 }
+
+// install onto every ticked server: one job per server, run one after another
 async function openInstall(gi, ri){
-  const p = state.plan, r = state.addons.res.groups[gi].results[ri], proxy = isProxy(p);
-  const store = STORE_NAMES[r.source]||r.source;
-  $("#dlgBody").innerHTML = `<h2 style="margin-top:0">Install ${esc(r.title)}</h2><div class="mut">Loading versions from ${esc(store)}…</div>`;
+  const p = state.plan, r = state.addons.res.groups[gi].results[ri];
+  const store = STORE_NAMES[r.source]||r.source, tg = targets();
+  const head = `<h2 style="margin-top:0">Install ${esc(r.title)}</h2>`;
+  $("#dlgBody").innerHTML = head + `<div class="mut">Loading versions from ${esc(store)}…</div>`;
   if(!$("#dlg").open) $("#dlg").showModal();
-  let v;
-  try{ v = await api(`/api/addons/versions?${new URLSearchParams({server:p.id, source:r.source, ref:r.ref})}`); }
-  catch(e){ $("#dlgBody").innerHTML = `<h2 style="margin-top:0">Install ${esc(r.title)}</h2><div class="bad">${esc(e.message)}</div>`; return; }
-  const vs = v.versions||[];
-  if(!vs.length){
-    $("#dlgBody").innerHTML = `<h2 style="margin-top:0">Install ${esc(r.title)}</h2>
-      <div>${esc(store)} has no version Craftsmith can download for ${esc(proxy?(p.jar.project||"this proxy"):"this server")}.
+  const per = await Promise.all(tg.map(id=>api(`/api/addons/versions?${new URLSearchParams({server:id, source:r.source, ref:r.ref})}`)
+    .then(v=>({id, ...v})).catch(e=>({id, error:e.message, versions:[]}))));
+  const main = per.find(x=>x.id===p.id && x.versions.length) || per.find(x=>x.versions.length);
+  if(!main){
+    $("#dlgBody").innerHTML = head + `<div>${esc(store)} has no version Craftsmith can download for ${tg.length>1?"these servers":"this server"}.
       <a href="${esc(r.page)}" target="_blank" rel="noopener">Open its page ↗</a></div>`;
     return;
   }
+  const vs = main.versions, mainSrv = {kind:main.kind, jar:{mc:main.mc}, target:main.mc};
   const pick = Math.max(0, vs.findIndex(o=>o.mc_ok!==false));
-  state.install = {r, vs};
-  $("#dlgBody").innerHTML = `<h2 style="margin-top:0">Install ${esc(r.title)}</h2>
-    <div class="mut small">From ${esc(store)} onto ${esc(p.name)}</div>
-    <div class="row" style="margin-top:12px"><label>Version <select id="iver">${vs.map((o,k)=>`<option value="${k}" ${k===pick?"selected":""}>${esc(verLabel(o,p,proxy))}</option>`).join("")}</select></label></div>
-    <div style="margin-top:10px"><label><input type="checkbox" id="irestart" ${v.running?"checked":"disabled"}>
-      ${v.running?`Restart ${esc(p.name)} now so it loads (players are disconnected)`:`${esc(p.name)} is stopped. It loads when the server starts.`}</label></div>
+  const on = Object.fromEntries((r.installed_on||[]).map(x=>[x.id, x.file]));
+  state.install = {r, vs, per, on};
+  $("#dlgBody").innerHTML = head + `<div class="mut small">From ${esc(store)}</div>
+    <div class="row" style="margin-top:12px"><label>Version <select id="iver" onchange="installRows()">${vs.map((o,k)=>
+      `<option value="${k}" ${k===pick?"selected":""}>${esc(verLabel(o,mainSrv,isProxy(mainSrv)))}</option>`).join("")}</select></label></div>
+    <h3>Servers</h3><div id="irows"></div>
+    <div style="margin-top:10px"><label><input type="checkbox" id="irestart" checked> Restart the running servers now so it loads (players are disconnected)</label></div>
     <div><label><input type="checkbox" id="ibackup"> Crafty backup first</label></div>
-    <div class="mut small" style="margin-top:8px">Craftsmith checks the download is a plugin, that it isn't installed already, and that the plugins it needs are installed.
-      It keeps checking ${esc(store)} for updates to it. Roll back in History removes it again.</div>
-    <div class="row" style="margin-top:12px"><button class="pri" onclick="doInstall()">Install</button></div>`;
+    <div class="mut small" style="margin-top:8px">Each server gets its own job, run one after another. Craftsmith checks the download is a plugin, that it isn't installed already, and that the plugins it needs are installed.
+      It keeps checking ${esc(store)} for updates to it. Roll back in a server's History removes it again.</div>
+    <div class="row" style="margin-top:12px"><button class="pri" id="ibtn" onclick="doInstall()">Install</button></div>`;
+  installRows();
+}
+function installRows(){
+  const {vs, per, on} = state.install, o = vs[+$("#iver").value];
+  let any = false;
+  $("#irows").innerHTML = per.map(x=>{
+    let why = "";
+    if(on[x.id]) why = "already installed ("+on[x.id]+")";
+    else if(x.error) why = x.error;
+    else if(!x.versions.length) why = "no version for this server's platform";
+    else if(!x.versions.some(v=>v.key===o.key)) why = "this version isn't offered for this server";
+    const v = x.versions.find(v=>v.key===o.key);
+    const tag = !why && v && v.mc_ok===false && x.mc ? ` <span class="pill warn">no ${esc(x.mc)} tag</span>` : "";
+    if(!why) any = true;
+    return `<div style="padding:3px 0"><label><input type="checkbox" class="isrv" value="${x.id}" ${why?"disabled":"checked"}>
+      ${esc(srvName(x.id))} <span class="mut small">${esc(x.running?"running":"stopped")}${why?" · "+esc(why):""}</span>${tag}</label></div>`;
+  }).join("");
+  $("#ibtn").disabled = !any;
 }
 async function doInstall(){
-  const p = state.plan, {r, vs} = state.install, o = vs[+$("#iver").value];
-  await run(api(`/api/servers/${p.id}/install`, {source:r.source, ref:r.ref, key:o.key,
-    restart:$("#irestart").checked, backup:$("#ibackup").checked}));
+  const {r, vs} = state.install, o = vs[+$("#iver").value];
+  const ids = [...document.querySelectorAll(".isrv:checked")].map(c=>c.value);
+  if(!ids.length) return alert("Tick at least one server.");
+  const body = {source:r.source, ref:r.ref, key:o.key, restart:$("#irestart").checked, backup:$("#ibackup").checked};
+  const jobs = [];
+  for(const id of ids){
+    try{ jobs.push({id, job:(await api(`/api/servers/${id}/install`, body)).job}); }
+    catch(e){ jobs.push({id, error:e.message}); }
+  }
+  trackJobs(`Installing ${r.title} ${o.version}`, jobs);
 }
-async function removeAddon(i){
-  const p = state.plan, x = p.plugins[i];
-  if(!confirm(`Remove ${x.name} from ${p.name}?\n\n${x.file} moves to Craftsmith's data folder, and you can put it back under Removed add-ons. Its settings folder stays.`)) return;
-  try{ await api(`/api/servers/${p.id}/disable`, {file:x.file}); }catch(e){ return alert(e.message); }
-  if(p.running && confirm(`${x.name} is removed. ${p.name} unloads it at the next restart.\n\nRestart ${p.name} now? Players are disconnected.`))
-    await run(api(`/api/servers/${p.id}/power`, {action:"restart"}));
-  select(p.id);
+// a small dialog that follows several jobs
+async function trackJobs(title, jobs){
+  clearTimeout(state.trackTimer);
+  const st = await Promise.all(jobs.map(x=>x.job ? api(`/api/jobs/${x.job}`).catch(()=>null) : null));
+  $("#dlgBody").innerHTML = `<h2 style="margin-top:0">${esc(title)}</h2><table>${jobs.map((x,k)=>{
+    const j = st[k];
+    return `<tr><td>${esc(srvName(x.id))}</td><td style="min-width:180px">${x.msg?`<span class="mut">${esc(x.msg)}</span>`:x.error?`<span class="bad">${esc(x.error)}</span>`
+      : !j?"" : active(j)?bar(j) : `<span class="pill ${j.status==="done"?"ok":j.status==="done_with_errors"?"warn":"bad"}">${esc(j.status.replaceAll("_"," "))}</span>`}</td>
+      <td>${x.job?`<button onclick="showJob(${x.job})">Log</button>`:""}</td></tr>`;}).join("")}</table>
+    <div class="mut small" style="margin-top:8px">Jobs run one after another. You can close this; each server's History has the details.</div>`;
+  if(!$("#dlg").open) $("#dlg").showModal();
+  if(st.some(j=>j && active(j))) state.trackTimer = setTimeout(()=>{ if($("#dlg").open && $("#dlgBody h2") && $("#dlgBody h2").textContent===title) trackJobs(title, jobs); }, 2500);
+  else loadServers();
 }
-async function purgeAddon(f){
-  if(!confirm(`Delete ${f} for good? This can't be undone.`)) return;
-  try{ await api(`/api/servers/${state.plan.id}/purge`, {file:f}); }catch(e){ return alert(e.message); }
-  select(state.plan.id);
+
+// remove from any of the ticked servers that have it
+function openRemove(i){
+  const x = state.addons.rows[i], srvs = state.addons.inst.filter(s=>x.on[s.id]);
+  state.remove = {x};
+  $("#dlgBody").innerHTML = `<h2 style="margin-top:0">Remove ${esc(x.name)}</h2>
+    ${srvs.map(s=>`<div style="padding:3px 0"><label><input type="checkbox" class="rsrv" value="${s.id}" checked>
+      ${esc(s.name)} <span class="mut small">${esc(x.on[s.id].file)} · ${esc(x.on[s.id].version||"")} · ${s.running?"running":"stopped"}</span></label></div>`).join("")}
+    <div style="margin-top:10px"><label><input type="checkbox" id="rrestart" checked> Restart the running ones now to unload it (players are disconnected)</label></div>
+    <div class="mut small" style="margin-top:8px">The jars move to Craftsmith's data folder; put them back under Removed add-ons. Settings folders stay.</div>
+    <div class="row" style="margin-top:12px"><button class="danger" onclick="doRemove()">Remove</button></div>`;
+  $("#dlg").showModal();
+}
+async function doRemove(){
+  const {x} = state.remove, restart = $("#rrestart").checked;
+  const ids = [...document.querySelectorAll(".rsrv:checked")].map(c=>c.value);
+  if(!ids.length) return alert("Tick at least one server.");
+  const jobs = [];
+  for(const id of ids){
+    const s = state.addons.inst.find(s=>s.id===id);
+    try{
+      await api(`/api/servers/${id}/disable`, {file:x.on[id].file});
+      if(restart && s.running) jobs.push({id, job:(await api(`/api/servers/${id}/power`, {action:"restart"})).job});
+      else jobs.push({id, msg:s.running?"removed; unloads at the next restart":"removed"});
+    }catch(e){ jobs.push({id, error:e.message}); }
+  }
+  trackJobs(`Removed ${x.name}`, jobs);
+  if(state.plan) loadInstalled();
+}
+async function enableOn(sid, f){
+  try{ const r = await api(`/api/servers/${sid}/enable`, {file:f}); if(r.note) alert(r.note); }catch(e){ return alert(e.message); }
+  loadInstalled();
+}
+async function purgeAddon(sid, f){
+  if(!confirm(`Delete ${f} from ${srvName(sid)} for good? This can't be undone.`)) return;
+  try{ await api(`/api/servers/${sid}/purge`, {file:f}); }catch(e){ return alert(e.message); }
+  loadInstalled();
 }
 async function rollback(job, mcChanged){
   let force=false;

@@ -63,6 +63,27 @@ def refresh_later(sid):
     threading.Thread(target=refresh_server, args=(sid,), daemon=True).start()
 
 
+def _ids(v):
+    ids = [x for x in (v or "").split(",") if x]
+    if any(not re.fullmatch(r"[a-z0-9-]+", x) for x in ids):
+        raise ValueError("bad server id")
+    return ids
+
+
+def _addon_overview(sid):
+    """What the Add-ons tab needs about one server (no update lookups)."""
+    try:
+        o = planner.overview(get_server(sid))
+    except Exception as e:
+        return {"id": sid, "error": str(e)}
+    j = o.get("jar") or {}
+    keep = ("name", "id", "file", "version", "store", "store_name", "source", "ref", "modrinth_project")
+    return {"id": o["id"], "name": o["name"], "running": o.get("running"), "error": o.get("error"),
+            "kind": o.get("kind"), "project": j.get("project"), "mc": j.get("mc"), "version": j.get("version"),
+            "plugins": [{k: p.get(k) for k in keep} for p in o.get("plugins") or []],
+            "disabled": o.get("disabled") or [], "job": o.get("job")}
+
+
 def summarize(p):
     j = p.get("jar") or {}
     return {"id": p["id"], "name": p["name"], "running": p.get("running"), "error": p.get("error"),
@@ -215,6 +236,8 @@ class H(BaseHTTPRequestHandler):
             with _plans_lock:
                 _plans.clear()
             return self._send(200, {"ok": True})
+        if method == "GET" and path == "/api/addons/installed":
+            return self._send(200, {"servers": [_addon_overview(sid) for sid in _ids(a.get("servers"))]})
         if method == "GET" and path in ("/api/addons/search", "/api/addons/versions"):
             o = planner.overview(get_server(a.get("server") or ""))
             if o.get("error"):
@@ -222,8 +245,11 @@ class H(BaseHTTPRequestHandler):
             kind, mc = o["kind"], (o.get("jar") or {}).get("mc")
             if path.endswith("/search"):
                 r = addons.search(a.get("q"), a.get("source") or "all", kind, mc)
+                others = [_addon_overview(x) for x in _ids(a.get("targets")) if x != o["id"]]
+                targets = [(o["id"], o["name"], o["plugins"])] + [(x["id"], x["name"], x["plugins"]) for x in others if not x.get("error")]
                 for g in r["groups"]:
                     addons.mark_installed(g["results"], o["plugins"])
+                    addons.installed_on(g["results"], targets)
                 return self._send(200, dict(r, kind=kind, mc=mc))
             src, ref = a.get("source"), a.get("ref")
             if src not in sources.SOURCES or not ref:

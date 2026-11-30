@@ -206,6 +206,17 @@ def search(q, source, kind, mc):
         return {"from_url": False, "groups": list(ex.map(one, srcs))}
 
 
+def installed_on(results, servers):
+    """servers: [(id, name, plugins)]. Sets r["installed_on"] = [{id, name, file}] for each result."""
+    for r in results:
+        r["installed_on"] = []
+    for sid, name, plugins in servers:
+        for r, m in zip(results, mark_installed([dict(x) for x in results], plugins)):
+            if m.get("installed"):
+                r["installed_on"].append({"id": sid, "name": name, "file": m["installed"]})
+    return results
+
+
 def mark_installed(results, plugins):
     """Flag results that match an installed plugin (same source+ref, Modrinth project or name)."""
     by_ref = {(p.get("source"), (p.get("ref") or "").split("@")[0].lower()): p["file"] for p in plugins}
