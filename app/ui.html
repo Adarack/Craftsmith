@@ -110,18 +110,22 @@ async function api(path, body){
 }
 let state = {servers:[], sel:null, plan:null, target:null,
   addons:{q:"", source:"all", res:null, loading:false, error:null, sid:null, targets:null, followSel:true}};
-const TABS = {updates:"Updates & versions", addons:"Add-ons"};
+const TABS = {updates:"Updates & versions", addons:"Add-ons", queue:"Queue"};
 state.tab = TABS[location.hash.slice(1)] ? location.hash.slice(1) : "updates";
+state.queue = {items:[], jobs:[]};
 function drawTabs(){
-  $("#tabs").innerHTML = Object.entries(TABS).map(([k,v])=>`<button class="${state.tab===k?"on":""}" onclick="setTab('${k}')">${v}</button>`).join("");
+  const n = state.queue.items.length, busy = state.queue.jobs.filter(active).length;
+  $("#tabs").innerHTML = Object.entries(TABS).map(([k,v])=>`<button class="${state.tab===k?"on":""}" onclick="setTab('${k}')">${v}${
+    k==="queue"&&(n||busy)?` <span class="pill ${n?"acc":"warn"}">${n?n:busy+" running"}</span>`:""}</button>`).join("");
 }
 function setTab(t){
   state.tab = t; history.replaceState(null, "", "#"+t); drawTabs();
-  if(state.plan) renderView();
+  if(t==="queue" || state.plan) renderView();
 }
 window.addEventListener("hashchange", ()=>{ const t=location.hash.slice(1); if(TABS[t] && t!==state.tab) setTab(t); });
 function renderView(){
-  if(state.tab==="addons") renderAddons();
+  if(state.tab==="queue") renderQueue();
+  else if(state.tab==="addons") renderAddons();
   else { render(); loadJobs(); }
 }
 const active = j => j && ["queued","running"].includes(j.status);
@@ -173,7 +177,8 @@ async function loadServers(){
   $("#last").textContent = "Last check: "+ago(r.last_check);
   const busy = r.servers.some(s=>active(s.job));
   clearTimeout(state.poll);
-  state.poll = setTimeout(()=>{ loadServers(); if(busy && state.plan) loadJobs(); }, busy?3000:30000);
+  state.poll = setTimeout(()=>{ loadServers(); if(busy && state.plan && state.tab==="updates") loadJobs(); }, busy?3000:30000);
+  loadQueue();
 }
 async function checkNow(){
   const b=$("#checkBtn"); b.disabled=true; b.textContent="Checking…";
@@ -259,6 +264,8 @@ function render(){
       <label><input type="checkbox" id="optBackup" checked> Crafty backup first</label>
       ${p.blockers&&p.blockers.length&&p.mc_change?`<label class="bad"><input type="checkbox" id="optForce"> Go ahead despite the blockers</label>`:""}
       <span style="flex:1"></span>
+      <span id="queuedNote" class="ok small"></span>
+      <button id="queueBtn" onclick="queueApply()">Add to queue</button>
       <button class="pri" id="applyBtn" onclick="apply()">Apply selected</button>
     </div>
     <div class="mut small">Apply = download + verify → Crafty backup → stop → swap (old files kept for rollback) → start → read the log.
@@ -296,6 +303,7 @@ function syncApply(){
   const any = pickedPins().length || ($("#srvUpd")&&$("#srvUpd").checked)
     || [...document.querySelectorAll(".pchk:checked,.rchk:checked")].some(c=>!c.disabled);
   btn.disabled = !any || (p.hard_blockers||[]).length>0;
+  if($("#queueBtn")) $("#queueBtn").disabled = btn.disabled;
 }
 async function loadJobs(){
   const p = state.plan; if(!p) return;
@@ -307,7 +315,7 @@ async function loadJobs(){
     const cls = jb.status==="done"?"ok":jb.status==="done_with_errors"?"warn":["running","queued"].includes(jb.status)?"acc":"bad";
     return `<tr><td class="small mut">${new Date(jb.created*1000).toLocaleString()}</td><td>${esc(jb.kind)}</td>
       <td style="min-width:150px">${active(jb)?bar(jb):`<span class="pill ${cls}">${esc(jb.status.replaceAll("_"," "))}</span>`}</td>
-      <td class="small">${m?[m.server_jar?esc(m.server_jar.from)+" → "+esc(m.server_jar.to):"",...m.plugins.map(x=>esc(x.name)+" "+esc(x.from)+" → "+esc(x.to)),...(m.added||[]).map(x=>"added "+esc(x.name)+" "+esc(x.version))].filter(Boolean).join("<br>"):(jb.result&&jb.result.error?`<span class="bad">${esc(jb.result.error)}</span>`:"")}</td>
+      <td class="small">${m?[m.server_jar?esc(m.server_jar.from)+" → "+esc(m.server_jar.to):"",...m.plugins.map(x=>esc(x.name)+" "+esc(x.from)+" → "+esc(x.to)),...(m.added||[]).map(x=>"added "+esc(x.name)+" "+esc(x.version)),...(m.removed||[]).map(x=>"removed "+esc(x.name))].filter(Boolean).join("<br>"):(jb.result&&jb.result.error?`<span class="bad">${esc(jb.result.error)}</span>`:"")}</td>
       <td style="white-space:nowrap"><button onclick="showJob(${jb.id})">Log</button>
         ${m&&!m.undone?`<button onclick="rollback(${jb.id},${m.mc_from!==m.mc_to})">Roll back</button>`:""}
         ${m&&m.backup?`<button class="danger" onclick="restore('${esc(m.backup.backup_id)}','${esc(m.backup.file)}')">Restore backup</button>`:""}</td></tr>`;}).join("")}</table>`
@@ -318,14 +326,15 @@ async function power(action){
   if(action!=="backup" && !confirm(`${action[0].toUpperCase()+action.slice(1)} ${state.plan.name}?`)) return;
   await run(api(`/api/servers/${state.plan.id}/power`,{action}));
 }
-async function apply(){
+// what's selected on the Updates tab: {body, lines, notes} or null
+function collectApply(){
   const p = state.plan, proxy = ["velocity","waterfall","bungeecord"].includes(p.kind);
   const picked = pickedPins();
   const pins = {}; picked.forEach(({i,key})=>pins[p.plugins[i].file]=key);
   const plugins = [...document.querySelectorAll(".pchk:checked")].map(e=>e.value).filter(f=>!(f in pins));
   const replace = [...document.querySelectorAll(".rchk:checked")].map(e=>e.value).filter(f=>!(f in pins));
   const srv = !!($("#srvUpd")&&$("#srvUpd").checked);
-  if(!plugins.length && !replace.length && !srv && !picked.length) return alert("Nothing selected.");
+  if(!plugins.length && !replace.length && !srv && !picked.length) return null;
   const lines = [], notes = new Set();
   if(srv) lines.push(`Server jar → ${p.server_update.project} ${p.server_update.version} build ${p.server_update.build}`);
   plugins.forEach(f=>{ const x=p.plugins.find(y=>y.file===f); lines.push(`${x.name} ${x.version} → ${x.candidate.version}`); });
@@ -340,10 +349,24 @@ async function apply(){
     lines.push(`${x.name} ${x.version} → ${o.version}${flags.length?"  ["+flags.join(", ")+"]":""}`);
   });
   if(p.mc_change) lines.unshift(`!! Minecraft ${p.jar.mc} → ${p.target}: the world is upgraded and can't be downgraded.`);
-  const extra = notes.size ? "\n\n" + [...notes].join("\n") : "";
-  if(!confirm(`Apply to ${p.name}?\n\n${lines.join("\n")}${extra}\n\nThe server ${p.running?"will be stopped and started again":"is stopped and will stay stopped"}.`)) return;
-  await run(api(`/api/servers/${p.id}/apply`,{target:p.target, server_build:srv, plugins, replace, pins,
-    backup:$("#optBackup").checked, force:!!($("#optForce")&&$("#optForce").checked)}));
+  return {lines, notes:[...notes], body:{target:p.target, server_build:srv, plugins, replace, pins,
+    backup:$("#optBackup").checked, force:!!($("#optForce")&&$("#optForce").checked)}};
+}
+async function apply(){
+  const p = state.plan, c = collectApply();
+  if(!c) return alert("Nothing selected.");
+  const extra = c.notes.length ? "\n\n" + c.notes.join("\n") : "";
+  if(!confirm(`Apply to ${p.name}?\n\n${c.lines.join("\n")}${extra}\n\nThe server ${p.running?"will be stopped and started again":"is stopped and will stay stopped"}.`)) return;
+  await run(api(`/api/servers/${p.id}/apply`, c.body));
+}
+async function queueApply(){
+  const p = state.plan, c = collectApply();
+  if(!c) return alert("Nothing selected.");
+  try{ await api("/api/queue/add", {server:p.id, kind:"apply", request:c.body, summary:c.lines}); }
+  catch(e){ return alert(e.message); }
+  $("#queuedNote").textContent = `Added ${c.lines.length} change${c.lines.length===1?"":"s"} to the queue`;
+  setTimeout(()=>{ if($("#queuedNote")) $("#queuedNote").textContent=""; }, 6000);
+  loadQueue();
 }
 function verLabel(o, p, proxy){
   const bits = [o.version];
@@ -536,7 +559,8 @@ async function openInstall(gi, ri){
     <div><label><input type="checkbox" id="ibackup"> Crafty backup first</label></div>
     <div class="mut small" style="margin-top:8px">Each server gets its own job, run one after another. Craftsmith checks the download is a plugin, that it isn't installed already, and that the plugins it needs are installed.
       It keeps checking ${esc(store)} for updates to it. Roll back in a server's History removes it again.</div>
-    <div class="row" style="margin-top:12px"><button class="pri" id="ibtn" onclick="doInstall()">Install</button></div>`;
+    <div class="row" style="margin-top:12px"><button class="pri" id="ibtn" onclick="doInstall()">Install now</button>
+      <button id="iqbtn" onclick="doInstall(true)">Add to queue</button></div>`;
   installRows();
 }
 function installRows(){
@@ -554,13 +578,23 @@ function installRows(){
     return `<div style="padding:3px 0"><label><input type="checkbox" class="isrv" value="${x.id}" ${why?"disabled":"checked"}>
       ${esc(srvName(x.id))} <span class="mut small">${esc(x.running?"running":"stopped")}${why?" · "+esc(why):""}</span>${tag}</label></div>`;
   }).join("");
-  $("#ibtn").disabled = !any;
+  $("#ibtn").disabled = !any; $("#iqbtn").disabled = !any;
 }
-async function doInstall(){
+async function doInstall(toQueue){
   const {r, vs} = state.install, o = vs[+$("#iver").value];
   const ids = [...document.querySelectorAll(".isrv:checked")].map(c=>c.value);
   if(!ids.length) return alert("Tick at least one server.");
   const body = {source:r.source, ref:r.ref, key:o.key, restart:$("#irestart").checked, backup:$("#ibackup").checked};
+  if(toQueue){
+    const req = {installs:[{source:r.source, ref:r.ref, key:o.key, title:r.title, version:o.version}], restart:body.restart, backup:body.backup};
+    const out = [];
+    for(const id of ids){
+      try{ await api("/api/queue/add", {server:id, kind:"install", request:req, summary:[`Install ${r.title} ${o.version}`]}); out.push({id, msg:"added to the queue"}); }
+      catch(e){ out.push({id, error:e.message}); }
+    }
+    loadQueue();
+    return trackJobs(`Queued ${r.title} ${o.version}`, out);
+  }
   const jobs = [];
   for(const id of ids){
     try{ jobs.push({id, job:(await api(`/api/servers/${id}/install`, body)).job}); }
@@ -580,7 +614,7 @@ async function trackJobs(title, jobs){
     <div class="mut small" style="margin-top:8px">Jobs run one after another. You can close this; each server's History has the details.</div>`;
   if(!$("#dlg").open) $("#dlg").showModal();
   if(st.some(j=>j && active(j))) state.trackTimer = setTimeout(()=>{ if($("#dlg").open && $("#dlgBody h2") && $("#dlgBody h2").textContent===title) trackJobs(title, jobs); }, 2500);
-  else loadServers();
+  else { loadServers(); loadQueue(); }
 }
 
 // remove from any of the ticked servers that have it
@@ -591,25 +625,29 @@ function openRemove(i){
     ${srvs.map(s=>`<div style="padding:3px 0"><label><input type="checkbox" class="rsrv" value="${s.id}" checked>
       ${esc(s.name)} <span class="mut small">${esc(x.on[s.id].file)} · ${esc(x.on[s.id].version||"")} · ${s.running?"running":"stopped"}</span></label></div>`).join("")}
     <div style="margin-top:10px"><label><input type="checkbox" id="rrestart" checked> Restart the running ones now to unload it (players are disconnected)</label></div>
-    <div class="mut small" style="margin-top:8px">The jars move to Craftsmith's data folder; put them back under Removed add-ons. Settings folders stay.</div>
-    <div class="row" style="margin-top:12px"><button class="danger" onclick="doRemove()">Remove</button></div>`;
+    <div><label><input type="checkbox" id="rbackup"> Crafty backup first</label></div>
+    <div class="mut small" style="margin-top:8px">Each server gets its own job. The jars move to Craftsmith's data folder; put them back under Removed add-ons, or Roll back the job. Settings folders stay.
+      Craftsmith won't remove a plugin another installed plugin needs.</div>
+    <div class="row" style="margin-top:12px"><button class="danger" onclick="doRemove()">Remove now</button>
+      <button onclick="doRemove(true)">Add to queue</button></div>`;
   $("#dlg").showModal();
 }
-async function doRemove(){
-  const {x} = state.remove, restart = $("#rrestart").checked;
+async function doRemove(toQueue){
+  const {x} = state.remove, restart = $("#rrestart").checked, backup = $("#rbackup").checked;
   const ids = [...document.querySelectorAll(".rsrv:checked")].map(c=>c.value);
   if(!ids.length) return alert("Tick at least one server.");
-  const jobs = [];
+  const out = [];
   for(const id of ids){
-    const s = state.addons.inst.find(s=>s.id===id);
+    const file = x.on[id].file;
     try{
-      await api(`/api/servers/${id}/disable`, {file:x.on[id].file});
-      if(restart && s.running) jobs.push({id, job:(await api(`/api/servers/${id}/power`, {action:"restart"})).job});
-      else jobs.push({id, msg:s.running?"removed; unloads at the next restart":"removed"});
-    }catch(e){ jobs.push({id, error:e.message}); }
+      if(toQueue){
+        await api("/api/queue/add", {server:id, kind:"remove", request:{files:[file], restart, backup}, summary:[`Remove ${x.name} (${file})`]});
+        out.push({id, msg:"added to the queue"});
+      } else out.push({id, job:(await api(`/api/servers/${id}/remove`, {files:[file], restart, backup})).job});
+    }catch(e){ out.push({id, error:e.message}); }
   }
-  trackJobs(`Removed ${x.name}`, jobs);
-  if(state.plan) loadInstalled();
+  loadQueue();
+  trackJobs(`${toQueue?"Queued removing":"Removing"} ${x.name}`, out);
 }
 async function enableOn(sid, f){
   try{ const r = await api(`/api/servers/${sid}/enable`, {file:f}); if(r.note) alert(r.note); }catch(e){ return alert(e.message); }
@@ -619,6 +657,88 @@ async function purgeAddon(sid, f){
   if(!confirm(`Delete ${f} from ${srvName(sid)} for good? This can't be undone.`)) return;
   try{ await api(`/api/servers/${sid}/purge`, {file:f}); }catch(e){ return alert(e.message); }
   loadInstalled();
+}
+
+// ---------------------------------------------------------------- Queue tab
+async function loadQueue(){
+  try{ state.queue = await api("/api/queue"); }catch(e){ return; }
+  drawTabs();
+  if(state.tab==="queue") renderQueue();
+}
+const KIND_LABEL = {apply:"Update", install:"Install", remove:"Remove"};
+function renderQueue(){
+  const {items, jobs} = state.queue;
+  const groups = [];
+  items.forEach(it=>{ let g = groups.find(g=>g.id===it.server_id); if(!g){ g={id:it.server_id, name:it.server_name, items:[]}; groups.push(g); } g.items.push(it); });
+  const running = jobs.filter(active).sort((a,b)=>a.id-b.id), recent = jobs.filter(j=>!active(j)).slice(0,25);
+  const flags = its => {
+    const backup = its.some(it=>it.kind==="apply" ? it.request.backup!==false : it.request.backup);
+    const stops = its.some(it=>it.kind==="apply") ;
+    const restart = stops || its.some(it=>it.request.restart);
+    return `${backup?"Crafty backup first":"no backup"} · ${stops?"stops and starts the server":restart?"restarts the server if it's running":"no restart (changes load at the next one)"}`;
+  };
+  $("#detail").innerHTML = `
+  <div class="card">
+    <div class="row"><h2 style="margin:0;flex:1">Queued changes <span class="mut small">${items.length}</span></h2>
+      <button onclick="queueClear()" ${items.length?"":"disabled"}>Clear all</button>
+      <button class="pri" onclick="queueRun()" ${items.length?"":"disabled"}>Run all</button></div>
+    <div class="mut small" style="margin-top:4px">Nothing here runs until you press Run. Each server's changes run together as one job: one backup, one stop and start, one log check.
+      The servers' jobs then run one after another.</div>
+    ${groups.length?groups.map(g=>`
+      <div style="margin-top:14px;border-top:1px solid var(--line);padding-top:10px">
+        <div class="row"><b style="flex:1">${esc(g.name)}</b><span class="mut small">${esc(flags(g.items))}</span>
+          <button onclick="queueRun('${g.id}')">Run ${esc(g.name)}</button>
+          <a href="#" class="small bad" onclick="queueClear('${g.id}');return false">clear</a></div>
+        ${g.items.map(it=>{ const k = items.indexOf(it); return `<div class="row" style="align-items:flex-start;padding:6px 0 6px 8px">
+          <span class="pill ${it.kind==="remove"?"bad":it.kind==="install"?"ok":"acc"}" style="min-width:64px;text-align:center">${esc(KIND_LABEL[it.kind]||it.kind)}</span>
+          <div style="flex:1">${it.summary.map(l=>`<div class="small">${esc(l)}</div>`).join("")}
+            <div class="mut small">added ${esc(ago(it.created))}${it.kind!=="apply"?` · ${it.request.backup?"backup":"no backup"} · ${it.request.restart?"restart":"no restart"}`:""}</div></div>
+          <a href="#" class="small" title="Move up" onclick="queueMove(${it.id},-1);return false" ${k===0?'style="visibility:hidden"':""}>↑</a>
+          <a href="#" class="small" title="Move down" onclick="queueMove(${it.id},1);return false" ${k===items.length-1?'style="visibility:hidden"':""}>↓</a>
+          <a href="#" class="small bad" title="Take it out of the queue" onclick="queueDelete(${it.id});return false">✕</a></div>`;}).join("")}
+      </div>`).join("")
+    :`<div class="empty">The queue is empty. Use <b>Add to queue</b> on the Updates & versions or Add-ons tab.</div>`}
+  </div>
+
+  <div class="card"><h2>Running and waiting <span class="mut small">${running.length}</span></h2>
+    ${running.length?`<table>${running.map(j=>`<tr><td>${esc(j.server_name)}</td><td>${esc(j.kind)}</td>
+      <td style="min-width:220px">${bar(j)}</td>
+      <td style="white-space:nowrap;text-align:right"><button onclick="showJob(${j.id})">Log</button>
+        ${j.status==="queued"?`<button class="danger" onclick="cancelJob(${j.id})">Cancel</button>`:""}</td></tr>`).join("")}</table>`
+      :`<div class="mut">No jobs are running.</div>`}
+  </div>
+
+  <div class="card"><h2>Recent jobs</h2>
+    ${recent.length?`<table>${recent.map(j=>{
+      const cls = j.status==="done"?"ok":j.status==="done_with_errors"?"warn":j.status==="cancelled"?"":"bad";
+      return `<tr><td class="small mut">${new Date(j.created*1000).toLocaleString()}</td><td>${esc(j.server_name)}</td><td>${esc(j.kind)}</td>
+        <td><span class="pill ${cls}">${esc(j.status.replaceAll("_"," "))}</span>${j.result&&j.result.error?`<div class="bad small">${esc(j.result.error.slice(0,160))}</div>`:""}</td>
+        <td style="text-align:right"><button onclick="showJob(${j.id})">Log</button></td></tr>`;}).join("")}</table>`
+      :`<div class="mut">No jobs yet.</div>`}
+  </div>`;
+  clearTimeout(state.qpoll);
+  state.qpoll = setTimeout(()=>{ if(state.tab==="queue") loadQueue(); }, running.length?2500:15000);
+}
+async function queueRun(sid){
+  const items = state.queue.items.filter(it=>!sid || it.server_id===sid);
+  const names = [...new Set(items.map(it=>it.server_name))];
+  if(!confirm(`Run ${items.length} queued change${items.length===1?"":"s"} on ${names.join(", ")}?\n\nEach server gets one job, and the jobs run one after another. Servers that are running get stopped and started again when a change needs it.`)) return;
+  let r;
+  try{ r = await api("/api/queue/run", sid?{server:sid}:{}); }catch(e){ return alert(e.message); }
+  await loadQueue();
+  trackJobs("Running the queue", r.started.map(x=>x.job?{id:x.id, job:x.job}:{id:x.id, error:x.error+" (left in the queue)"}));
+}
+async function queueDelete(id){ try{ await api("/api/queue/delete", {id}); }catch(e){ alert(e.message); } loadQueue(); }
+async function queueMove(id, dir){ try{ await api("/api/queue/move", {id, dir}); }catch(e){ alert(e.message); } loadQueue(); }
+async function queueClear(sid){
+  if(!confirm(sid?`Take every queued change for ${srvName(sid)} out of the queue?`:"Empty the whole queue?")) return;
+  try{ await api("/api/queue/clear", sid?{server:sid}:{}); }catch(e){ alert(e.message); }
+  loadQueue();
+}
+async function cancelJob(id){
+  if(!confirm("Cancel this job? It hasn't started, so nothing has changed yet.")) return;
+  try{ await api(`/api/jobs/${id}/cancel`, {}); }catch(e){ alert(e.message); }
+  loadQueue(); loadServers();
 }
 async function rollback(job, mcChanged){
   let force=false;

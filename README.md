@@ -59,6 +59,11 @@ don't support yet. The world gets upgraded on the first start and can't be downg
   to Craftsmith's data folder so it can be put back, or deleted for good. Tick several servers to
   install onto or remove from all of them at once (one job per server, run one after another); the
   installed list then shows each add-on's version on each ticked server.
+- **Queues changes to run together.** Next to *Apply selected*, *Install* and *Remove* there's *Add to
+  queue*. The *Queue* tab lists the queued changes per server (reorder, take out, clear) and runs them:
+  each server's changes merge into one job (one backup, one stop and start, one log check), and the
+  servers' jobs run one after another. It also shows the jobs running or waiting (a waiting job can be
+  cancelled) and the recent jobs on every server.
 - **Holds, disables and controls servers.** You can hold a plugin at its current version, disable a
   plugin by moving it out of `plugins/` so it can be re-enabled later, and start, stop, restart or back
   up the server through Crafty.

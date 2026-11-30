@@ -23,10 +23,14 @@ def submit(server, kind, request):
 def worker():
     while True:
         jid, server, kind, req = _q.get()
+        if (store.job(jid) or {}).get("status") == "cancelled":
+            _q.task_done()
+            continue
         store.job_set(jid, status="running")
         log = lambda m: store.job_log(jid, m)
         try:
-            fn = {"apply": _apply, "install": _install, "rollback": _rollback, "restore_backup": _restore_backup,
+            fn = {"apply": _apply, "batch": _apply, "install": _install, "remove": _remove, "rollback": _rollback,
+                  "restore_backup": _restore_backup,
                   "start": _power, "stop": _power, "restart": _power, "backup": _backup}[kind]
             result = fn(jid, server, req, log) or {}
             status = result.pop("_status", "done")
@@ -39,6 +43,17 @@ def worker():
         if on_finished:
             threading.Thread(target=on_finished, args=(server["server_id"],), daemon=True).start()
         _q.task_done()
+
+
+def cancel(jid):
+    """Cancel a job that's still waiting its turn."""
+    j = store.job(jid)
+    if not j:
+        raise KeyError(jid)
+    if j["status"] != "queued":
+        raise ValueError("only a job that hasn't started yet can be cancelled")
+    store.job_set(jid, status="cancelled", finished=time.time())
+    store.job_log(jid, "Cancelled before it started")
 
 
 def start_worker():
@@ -172,8 +187,12 @@ def _install_name(x, c):
 
 
 def _apply(jid, server, req, log):
-    """req: {target, server_build (bool), plugins: [file...], replace: [file...], pins: {file: version key},
-    force: bool, backup: bool, start_after: 'auto'|bool}. A pin installs that exact version (newer or older)."""
+    """One job for any mix of changes to one server, with at most one stop/start:
+    req: {target, server_build (bool), plugins: [file], replace: [file], pins: {file: key},
+          installs: [{source, ref, key}], removes: [file], force, backup (default true),
+          start_after: 'auto'|bool, restart: bool}
+    Updates and the server jar need the server stopped. Installs and removes alone only restart it
+    when restart is set; otherwise they load / unload at the next restart."""
     sid = server["server_id"]
     sdir = planner.server_dir(server)
     log(f"Planning against {req.get('target') or 'current version'}")
@@ -185,10 +204,16 @@ def _apply(jid, server, req, log):
     if p["mc_change"] and p["blockers"] and not req.get("force"):
         raise RuntimeError("blocked: " + "; ".join(p["blockers"]))
 
-    want = set(req.get("plugins") or [])
-    swap = set(req.get("replace") or [])  # repackaged files to swap for the official file + name
-    pins = dict(req.get("pins") or {})  # file -> version key from the plugin's options
-    missing = set(pins) - {x["file"] for x in p["plugins"]}
+    by_file = {x["file"]: x for x in p["plugins"]}
+    removes = list(dict.fromkeys(req.get("removes") or []))
+    gone = [f for f in removes if f not in by_file]
+    if gone:
+        raise RuntimeError("not installed any more: " + ", ".join(gone))
+    rm = set(removes)  # a remove wins over an update of the same file
+    want = set(req.get("plugins") or []) - rm
+    swap = set(req.get("replace") or []) - rm
+    pins = {f: k for f, k in (req.get("pins") or {}).items() if f not in rm}
+    missing = set(pins) - set(by_file)
     if missing:
         raise RuntimeError("not installed any more: " + ", ".join(sorted(missing)))
     items = []  # (plugin, candidate, file name to install as)
@@ -209,7 +234,7 @@ def _apply(jid, server, req, log):
     names = [n for _, _, n in items]
     if len(set(n.lower() for n in names)) != len(names):
         raise RuntimeError("two plugins would get the same file name: " + ", ".join(names))
-    leaving = {x["file"].lower() for x, _, _ in items}
+    leaving = {x["file"].lower() for x, _, _ in items} | {f.lower() for f in rm}
     present = {f.lower() for f in os.listdir(os.path.join(sdir, "plugins"))}
     for x, _, n in items:
         if n.lower() != x["file"].lower() and n.lower() in present and n.lower() not in leaving:
@@ -217,16 +242,39 @@ def _apply(jid, server, req, log):
     srv = p.get("server_update") if req.get("server_build") else None
     if p["mc_change"] and not srv:
         raise RuntimeError("changing the Minecraft version needs the server jar update selected")
-    if not items and not srv:
+
+    # new add-ons: resolve the exact versions now
+    kind, proxy = p["kind"], p["kind"] in sources.PROXIES
+    adds = []  # [spec, candidate, descriptor, file name]
+    for spec in req.get("installs") or []:
+        opts = sources.versions(spec["source"], spec["ref"], kind, None if proxy else p["target"], None, 5)
+        c = next((v for v in opts if v.get("key") == spec["key"] and v.get("url")), None)
+        if not c:
+            raise RuntimeError(f"{spec.get('title') or spec['ref']}: version {spec['key']} isn't offered for download any more")
+        adds.append([spec, c, None, None])
+
+    if not items and not srv and not adds and not rm:
         return {"message": "nothing to do", "_status": "done"}
+
+    # what stays installed, to check dependencies both ways
+    stay = [x for x in p["plugins"] if x["file"] not in rm]
+    have = {}
+    for x in stay:
+        for n in (x.get("name"), x.get("id")):
+            if n:
+                have[n.lower()] = x["file"]
+    removed_names = {by_file[f]["name"].lower() for f in rm}
 
     running_now = crafty.is_running(sid)
     start_after = req.get("start_after", "auto")
-    will_start = start_after is True or (start_after == "auto" and running_now)
-    prog = Progress(jid, [("download", "Downloading", 10), ("backup", "Backing up", 35 if req.get("backup", True) else 0),
-                          ("stop", "Stopping", 10 if running_now else 0), ("swap", "Swapping files", 5),
+    need_stop = bool(items or srv) or (bool(req.get("restart")) and bool(running_now))
+    will_start = need_stop and (start_after is True or (start_after == "auto" and running_now))
+    prog = Progress(jid, [("download", "Downloading", 10 if (items or srv or adds) else 0),
+                          ("backup", "Backing up", 35 if req.get("backup", True) else 0),
+                          ("stop", "Stopping", 10 if need_stop and running_now else 0), ("swap", "Swapping files", 5),
                           ("start", "Starting", 40 if will_start else 0)])
-    n_dl = len(items) + (1 if srv else 0)
+    n_dl = len(items) + len(adds) + (1 if srv else 0)
+    done_dl = 0
 
     # 1. download everything first, verify
     stage = os.path.join(config.DATA_DIR, "staging", str(jid))
@@ -238,8 +286,9 @@ def _apply(jid, server, req, log):
             net.download(srv["url"], os.path.join(stage, "server.jar"), srv["hashes"])
             if not zipfile.is_zipfile(os.path.join(stage, "server.jar")):
                 raise RuntimeError("downloaded server jar isn't a jar")
-        for i, (x, c, _) in enumerate(items):
-            prog.set("download", (i + (1 if srv else 0)) / n_dl)
+            done_dl += 1
+        for x, c, _ in items:
+            prog.set("download", done_dl / n_dl)
             dest = os.path.join(stage, "p_" + x["file"])
             log(f"Downloading {x['name']} {c['version']}" + ("" if c.get("hashes") else " (source gives no checksum)"))
             net.download(c["url"], dest, c.get("hashes"))
@@ -248,6 +297,43 @@ def _apply(jid, server, req, log):
                 raise RuntimeError(f"{x['name']}: the download isn't a plugin jar")
             if got.lower() != x["name"].lower():
                 raise RuntimeError(f"{x['name']}: the download is plugin '{got}', not '{x['name']}'")
+            done_dl += 1
+        new_names = {}
+        for k, a in enumerate(adds):
+            spec, c = a[0], a[1]
+            prog.set("download", done_dl / n_dl)
+            dest = os.path.join(stage, f"a_{k}.jar")
+            log(f"Downloading {spec.get('title') or spec['ref']} {c['version']} (new)" + ("" if c.get("hashes") else " (source gives no checksum)"))
+            net.download(c["url"], dest, c.get("hashes"))
+            d = inventory.read_descriptor(dest)
+            if not d or not d.get("name"):
+                raise RuntimeError(f"{spec.get('title') or spec['ref']}: the download isn't a plugin jar")
+            name = d["name"]
+            if name.lower() in have or (d.get("id") or "").lower() in have:
+                raise RuntimeError(f"{name} is already installed ({have.get(name.lower()) or have.get(d['id'].lower())}). "
+                                   "Use Updates & versions to change its version.")
+            if name.lower() in new_names:
+                raise RuntimeError(f"{name} is in this batch twice")
+            fname = os.path.basename(c.get("filename") or "")
+            if not fname.lower().endswith(".jar"):
+                fname = re.sub(r"[^\w.+-]", "", name) + ".jar"
+            if fname.lower() in present and fname.lower() not in leaving:
+                raise RuntimeError(f"plugins/{fname} already exists")
+            if fname.lower() in {b[3].lower() for b in adds if b[3]}:
+                raise RuntimeError(f"two new add-ons would both be plugins/{fname}")
+            a[2], a[3] = d, fname
+            for n in (name, d.get("id")):
+                if n:
+                    new_names[n.lower()] = fname
+            done_dl += 1
+        for spec, c, d, fname in adds:
+            need = [x for x in d.get("depend") or [] if x.lower() not in have and x.lower() not in new_names]
+            if need:
+                raise RuntimeError(f"{d['name']} needs {', '.join(need)}, which isn't installed. Add it to the batch or install it first.")
+        for x in stay:
+            broken = [dep for dep in x.get("depend") or [] if dep.lower() in removed_names and dep.lower() not in new_names]
+            if broken:
+                raise RuntimeError(f"{x['name']} needs {', '.join(broken)}, so it can't be removed while {x['name']} stays")
 
         # 2. backup through Crafty
         backup = None
@@ -258,17 +344,19 @@ def _apply(jid, server, req, log):
         else:
             log("Skipping the Crafty backup (as asked)")
 
-        # 3. stop
+        # 3. stop (only when something needs it)
         known = _known_issues(sdir)
         expected = _expected_start(sdir)
-        prog.set("stop", 0)
-        was_running = crafty.stop(sid, log, lambda f: prog.set("stop", f))
+        was_running = running_now
+        if need_stop:
+            prog.set("stop", 0)
+            was_running = crafty.stop(sid, log, lambda f: prog.set("stop", f))
 
         # 4. swap, keeping the old files for rollback
         prog.set("swap", 0)
         rb = rollback_dir(sid, jid)
         os.makedirs(os.path.join(rb, "plugins"), exist_ok=True)
-        manifest = {"job": jid, "time": time.time(), "server_jar": None, "plugins": [],
+        manifest = {"job": jid, "time": time.time(), "server_jar": None, "plugins": [], "added": [], "removed": [],
                     "mc_from": p["jar"].get("mc"), "mc_to": p["target"] if srv else p["jar"].get("mc"),
                     "backup": backup}
         if srv:
@@ -296,111 +384,58 @@ def _apply(jid, server, req, log):
                                         "from": x["version"], "to": c["version"]})
             log(f"{x['name']}: {x['version']} -> {c['version']}"
                 + (f" ({x['file']} -> {new_name})" if new_name != x["file"] else ""))
+        if rm:
+            dd = planner.disabled_dir(sid)
+            os.makedirs(dd, exist_ok=True)
+            os.makedirs(os.path.join(rb, "removed"), exist_ok=True)
+            for f in removes:
+                x = by_file[f]
+                path = os.path.join(sdir, "plugins", f)
+                shutil.copy2(path, os.path.join(rb, "removed", f))
+                shutil.move(path, os.path.join(dd, f))
+                manifest["removed"].append({"file": f, "name": x["name"], "version": x.get("version")})
+                log(f"Removed {x['name']} ({f}); it's kept under Removed add-ons")
+        for k, (spec, c, d, fname) in enumerate(adds):
+            target = os.path.join(sdir, "plugins", fname)
+            tmp = target + ".craftsmith-new"
+            shutil.copyfile(os.path.join(stage, f"a_{k}.jar"), tmp)
+            _chown_like(tmp, os.path.join(sdir, "plugins"))
+            os.replace(tmp, target)
+            manifest["added"].append({"file": fname, "name": d["name"], "version": c["version"]})
+            log(f"Installed {d['name']} {c['version']} as plugins/{fname}")
+            # keep updating it from where it came from (built-in sources already know their plugins)
+            if d["name"].lower() not in sources.KNOWN and d["name"].lower() not in store.links():
+                store.set_link(d["name"], spec["source"], spec["ref"])
         json.dump(manifest, open(os.path.join(rb, "manifest.json"), "w"), indent=1)
         _prune_rollbacks(sid)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
     # 5. start and read the log
-    if start_after is True or (start_after == "auto" and was_running):
+    changed = [x["name"] for x, _, _ in items] + [a["name"] for a in manifest["added"]]
+    if need_stop and (start_after is True or (start_after == "auto" and was_running)):
         prog.set("start", 0)
-        res = _start_and_check(sid, sdir, log, [x["name"] for x, _, _ in items], known, prog, expected)
-    else:
+        res = _start_and_check(sid, sdir, log, changed, known, prog, expected)
+    elif need_stop:
         log("Server was stopped before; leaving it stopped")
         res = {"_status": "done"}
-    res["manifest"] = manifest
-    return res
-
-
-# ---------------------------------------------------------------- install a new add-on
-
-def _install(jid, server, req, log):
-    """req: {source, ref, key, restart: bool, backup: bool}. Adds a plugin the server doesn't have."""
-    sid = server["server_id"]
-    sdir = planner.server_dir(server)
-    o = planner.overview(server)
-    if o.get("error"):
-        raise RuntimeError(o["error"])
-    kind, mc = o["kind"], (o.get("jar") or {}).get("mc")
-    proxy = kind in sources.PROXIES
-    log(f"Looking up {sources.STORE_NAMES.get(req['source'], req['source'])} {req['ref']}")
-    opts = sources.versions(req["source"], req["ref"], kind, None if proxy else mc, None, 5)
-    c = next((v for v in opts if v.get("key") == req["key"] and v.get("url")), None)
-    if not c:
-        raise RuntimeError(f"version {req['key']} isn't offered for download any more")
-    have = {}  # installed plugin names and ids (Velocity dependencies use ids)
-    for p in o["plugins"]:
-        for n in (p.get("name"), p.get("id")):
-            if n:
-                have[n.lower()] = p["file"]
-
-    running_now = crafty.is_running(sid)
-    restart = bool(req.get("restart")) and bool(running_now)
-    prog = Progress(jid, [("download", "Downloading", 10), ("backup", "Backing up", 35 if req.get("backup") else 0),
-                          ("stop", "Stopping", 10 if restart else 0), ("swap", "Installing", 5),
-                          ("start", "Starting", 40 if restart else 0)])
-    stage = os.path.join(config.DATA_DIR, "staging", str(jid))
-    os.makedirs(stage, exist_ok=True)
-    try:
-        prog.set("download", 0)
-        dest = os.path.join(stage, "new.jar")
-        log(f"Downloading {c['version']}" + ("" if c.get("hashes") else " (source gives no checksum)"))
-        net.download(c["url"], dest, c.get("hashes"))
-        d = inventory.read_descriptor(dest)
-        if not d or not d.get("name"):
-            raise RuntimeError("the download isn't a plugin jar")
-        name = d["name"]
-        if name.lower() in have or (d.get("id") or "").lower() in have:
-            raise RuntimeError(f"{name} is already installed ({have.get(name.lower()) or have.get(d['id'].lower())}). "
-                               "Use the Updates tab to change its version.")
-        missing = [x for x in d.get("depend") or [] if x.lower() not in have]
-        if missing:
-            raise RuntimeError(f"{name} needs {', '.join(missing)}, which isn't installed. Install that first.")
-        fname = os.path.basename(c.get("filename") or "")
-        if not fname.lower().endswith(".jar"):
-            fname = re.sub(r"[^\w.+-]", "", name) + ".jar"
-        target = os.path.join(sdir, "plugins", fname)
-        if os.path.exists(target):
-            raise RuntimeError(f"plugins/{fname} already exists")
-        log(f"It's {name} {d.get('version') or c['version']}" + (f", which uses {', '.join(d['softdepend'])} if present" if d.get("softdepend") else ""))
-
-        backup = None
-        if req.get("backup"):
-            prog.set("backup", 0)
-            bid, bfile = crafty.run_backup(sid, log, lambda f: prog.set("backup", f))
-            backup = {"backup_id": bid, "file": bfile}
-        known = _known_issues(sdir)
-        expected = _expected_start(sdir)
-        if restart:
-            prog.set("stop", 0)
-            crafty.stop(sid, log, lambda f: prog.set("stop", f))
-
-        prog.set("swap", 0)
-        tmp = target + ".craftsmith-new"
-        shutil.copyfile(dest, tmp)
-        _chown_like(tmp, os.path.join(sdir, "plugins"))
-        os.replace(tmp, target)
-        log(f"Installed plugins/{fname}")
-        rb = rollback_dir(sid, jid)
-        os.makedirs(rb, exist_ok=True)
-        manifest = {"job": jid, "time": time.time(), "server_jar": None, "plugins": [], "mc_from": mc, "mc_to": mc,
-                    "added": [{"file": fname, "name": name, "version": c["version"]}], "backup": backup}
-        json.dump(manifest, open(os.path.join(rb, "manifest.json"), "w"), indent=1)
-        _prune_rollbacks(sid)
-        # keep updating it from where it came from (built-in sources already know their plugins)
-        if name.lower() not in sources.KNOWN and name.lower() not in store.links():
-            store.set_link(name, req["source"], req["ref"])
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
-
-    if restart:
-        prog.set("start", 0)
-        res = _start_and_check(sid, sdir, log, [name], known, prog, expected)
     else:
-        log("It loads at the next restart" if running_now else "The server is stopped; it loads when the server starts")
+        log("Changes load at the next restart" if running_now else "The server is stopped; changes load when it starts")
         res = {"_status": "done"}
     res["manifest"] = manifest
     return res
+
+
+def _install(jid, server, req, log):
+    """The Add-ons tab's Install: req {source, ref, key, restart, backup}."""
+    return _apply(jid, server, {"installs": [{"source": req["source"], "ref": req["ref"], "key": req["key"]}],
+                                "backup": bool(req.get("backup")), "restart": bool(req.get("restart"))}, log)
+
+
+def _remove(jid, server, req, log):
+    """The Add-ons tab's Remove: req {files, restart, backup}."""
+    return _apply(jid, server, {"removes": list(req.get("files") or []),
+                                "backup": bool(req.get("backup")), "restart": bool(req.get("restart"))}, log)
 
 
 def _prune_rollbacks(sid):
@@ -451,6 +486,16 @@ def _rollback(jid, server, req, log):
         if os.path.exists(path):
             os.remove(path)
         log(f"Removed {x['name']} (added by job {req['job']})")
+    for x in m.get("removed") or []:
+        path = os.path.join(sdir, "plugins", x["file"])
+        if not os.path.exists(path):
+            shutil.copy2(os.path.join(rb, "removed", x["file"]), path + ".craftsmith-new")
+            _chown_like(path + ".craftsmith-new", os.path.join(sdir, "plugins"))
+            os.replace(path + ".craftsmith-new", path)
+        parked = os.path.join(planner.disabled_dir(sid), x["file"])
+        if os.path.exists(parked):
+            os.remove(parked)
+        log(f"Put back {x['name']} (removed by job {req['job']})")
     for x in m["plugins"]:
         path = os.path.join(sdir, "plugins", x["file"])
         new = x.get("new_file")

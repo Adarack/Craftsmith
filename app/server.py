@@ -8,6 +8,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 _plans = {}  # (sid, target) -> (time, plan)
 _plans_lock = threading.Lock()
 _summary_lock = threading.Lock()
+_queue_lock = threading.Lock()
+QUEUE_KINDS = ("apply", "install", "remove")
 PLAN_TTL = 600
 
 
@@ -82,6 +84,93 @@ def _addon_overview(sid):
             "kind": o.get("kind"), "project": j.get("project"), "mc": j.get("mc"), "version": j.get("version"),
             "plugins": [{k: p.get(k) for k in keep} for p in o.get("plugins") or []],
             "disabled": o.get("disabled") or [], "job": o.get("job")}
+
+
+# ---------------------------------------------------------------- the queue: changes saved to run later
+
+def queue_items():
+    return store.kv_get("queue", [])
+
+
+def queue_add(sid, kind, request, summary):
+    if kind not in QUEUE_KINDS or not isinstance(request, dict):
+        raise ValueError("bad queue item")
+    server = get_server(sid)
+    with _queue_lock:
+        q = queue_items()
+        nid = int(store.kv_get("queue_seq", 0)) + 1
+        store.kv_set("queue_seq", nid)
+        item = {"id": nid, "server_id": sid, "server_name": server.get("server_name"), "kind": kind,
+                "request": request, "summary": [str(x)[:300] for x in (summary or [])][:60], "created": time.time()}
+        q.append(item)
+        store.kv_set("queue", q)
+    return item
+
+
+def queue_edit(fn):
+    with _queue_lock:
+        q = fn(queue_items())
+        store.kv_set("queue", q)
+        return q
+
+
+def merge(items):
+    """A server's queued items -> one apply request (one backup, one stop/start). Later items win
+    for the same plugin; a remove wins over an update of the same file."""
+    m = {"target": None, "server_build": False, "plugins": [], "replace": [], "pins": {}, "installs": [],
+         "removes": [], "force": False, "backup": False, "restart": False, "start_after": "auto"}
+    for it in items:
+        r = it["request"]
+        if it["kind"] == "apply":
+            m["target"] = r.get("target") or m["target"]
+            m["server_build"] = m["server_build"] or bool(r.get("server_build"))
+            for f in r.get("plugins") or []:
+                m["plugins"].append(f)
+            for f in r.get("replace") or []:
+                m["replace"].append(f)
+            for f, k in (r.get("pins") or {}).items():
+                m["pins"][f] = k
+                m["plugins"] = [x for x in m["plugins"] if x != f]
+                m["replace"] = [x for x in m["replace"] if x != f]
+            m["force"] = m["force"] or bool(r.get("force"))
+            m["backup"] = m["backup"] or r.get("backup", True) is not False
+            m["restart"] = True
+        elif it["kind"] == "install":
+            for spec in r.get("installs") or []:
+                m["installs"] = [s for s in m["installs"] if (s["source"], s["ref"]) != (spec["source"], spec["ref"])] + [spec]
+            m["backup"] = m["backup"] or bool(r.get("backup"))
+            m["restart"] = m["restart"] or bool(r.get("restart"))
+        elif it["kind"] == "remove":
+            m["removes"] += [f for f in r.get("files") or [] if f not in m["removes"]]
+            m["backup"] = m["backup"] or bool(r.get("backup"))
+            m["restart"] = m["restart"] or bool(r.get("restart"))
+    m["plugins"] = list(dict.fromkeys(m["plugins"]))
+    m["replace"] = list(dict.fromkeys(m["replace"]))
+    return m
+
+
+def queue_run(sid=None):
+    """Start the queued items (all, or one server's) as one batch job per server, in queue order."""
+    out = []
+    with _queue_lock:
+        q = queue_items()
+        groups = {}
+        for it in q:
+            if not sid or it["server_id"] == sid:
+                groups.setdefault(it["server_id"], []).append(it)
+        started = set()
+        for s, its in groups.items():
+            try:
+                server = get_server(s)
+                req = merge(its)
+                req["batch"] = [{"kind": it["kind"], "summary": it["summary"]} for it in its]
+                forget(s)
+                out.append({"id": s, "name": server.get("server_name"), "job": jobs.submit(server, "batch", req), "items": len(its)})
+                started |= {it["id"] for it in its}
+            except Exception as e:
+                out.append({"id": s, "name": its[0].get("server_name"), "error": str(e), "items": len(its)})
+        store.kv_set("queue", [it for it in q if it["id"] not in started])
+    return out
 
 
 def summarize(p):
@@ -257,6 +346,31 @@ class H(BaseHTTPRequestHandler):
             proxy = kind in sources.PROXIES
             vs = [v for v in sources.versions(src, ref, kind, None if proxy else mc, None, 5) if v.get("url")]
             return self._send(200, {"versions": vs, "kind": kind, "mc": mc, "running": o.get("running")})
+        if path == "/api/queue" and method == "GET":
+            return self._send(200, {"items": queue_items(), "jobs": store.jobs(limit=40)})
+        if path.startswith("/api/queue/") and method == "POST":
+            b, act = self._body(), path.rsplit("/", 1)[1]
+            if act == "add":
+                return self._send(200, {"item": queue_add(b.get("server") or "", b.get("kind"), b.get("request"), b.get("summary"))})
+            if act == "delete":
+                return self._send(200, {"items": queue_edit(lambda q: [x for x in q if x["id"] != int(b["id"])])})
+            if act == "clear":
+                return self._send(200, {"items": queue_edit(lambda q: [x for x in q if b.get("server") and x["server_id"] != b["server"]])})
+            if act == "move":
+                def mv(q):
+                    i = next((k for k, x in enumerate(q) if x["id"] == int(b["id"])), None)
+                    j = None if i is None else i + (1 if int(b.get("dir", 1)) > 0 else -1)
+                    if i is not None and 0 <= j < len(q):
+                        q[i], q[j] = q[j], q[i]
+                    return q
+                return self._send(200, {"items": queue_edit(mv)})
+            if act == "run":
+                return self._send(200, {"started": queue_run(b.get("server") or None), "items": queue_items()})
+            raise KeyError(path)
+        m = re.fullmatch(r"/api/jobs/(\d+)/cancel", path)
+        if method == "POST" and m:
+            jobs.cancel(int(m.group(1)))
+            return self._send(200, {"ok": True})
         m = re.fullmatch(r"/api/jobs/(\d+)", path)
         if method == "GET" and m:
             j = store.job(int(m.group(1)))
@@ -301,6 +415,13 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"job": jobs.submit(server, "install", {
                 "source": b["source"], "ref": str(b["ref"]), "key": str(b["key"]),
                 "restart": bool(b.get("restart")), "backup": bool(b.get("backup"))})})
+        if sub == "remove":
+            files = [str(f) for f in b.get("files") or []]
+            if not files:
+                raise ValueError("files is required")
+            forget(sid)
+            return self._send(200, {"job": jobs.submit(server, "remove", {
+                "files": files, "restart": bool(b.get("restart")), "backup": bool(b.get("backup"))})})
         if sub == "purge":
             jobs.purge_plugin(server, b["file"])
             refresh_later(sid)
