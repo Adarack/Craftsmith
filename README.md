@@ -87,6 +87,11 @@ don't support yet. The world gets upgraded on the first start and can't be downg
 - **Reports to Discord** (with `DISCORD_WEBHOOK_URL`): each job's changes, failures and new log errors.
 - **Housekeeping.** Settings shows what rollback copies, removed add-ons, archives and leftovers take up,
   with cleanup. Deleting a removed add-on can keep, archive or delete its settings folder.
+- **Edits config files.** The *Files* tab browses a server's folder and opens text configs
+  (`server.properties`, `bukkit.yml`, plugin `.yml`/`.json`/`.toml`…) in an editor; logs are read-only.
+  A save is refused if the file changed on disk since it was opened (plugins rewrite their configs),
+  invalid JSON or tab-indented YAML needs "save anyway", ownership and permissions are kept, and the
+  last 20 versions of each file are kept to restore. Paths can't leave the server's folder.
 - **Holds, disables and controls servers.** You can hold a plugin at its current version, disable a
   plugin by moving it out of `plugins/` so it can be re-enabled later, and start, stop, restart or back
   up the server through Crafty.

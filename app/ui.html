@@ -59,6 +59,10 @@ nav.tabs button.on{color:var(--fg);border-bottom-color:var(--acc);font-weight:60
 .ares:last-child{border-bottom:0}
 .ares .ic{width:40px;height:40px;border-radius:8px;flex:none;background:var(--chip);object-fit:cover}
 .ares .desc{overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+textarea.editor{width:100%;height:calc(100vh - 290px);min-height:320px;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;tab-size:2;
+  background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:10px;resize:vertical;white-space:pre;overflow:auto}
+textarea.editor[readonly]{opacity:.85}
+.flist td{padding:4px 8px} .flist a{display:inline-block;max-width:60vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
 .applybar{position:sticky;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:10px 0 2px;margin-top:10px}
 label{cursor:pointer}
 .bar{height:8px;background:var(--chip);border-radius:99px;overflow:hidden;margin:4px 0}
@@ -110,7 +114,7 @@ async function api(path, body){
 }
 let state = {servers:[], sel:null, plan:null, target:null,
   addons:{q:"", source:"all", res:null, loading:false, error:null, sid:null, targets:null, followSel:true}};
-const TABS = {updates:"Updates & versions", addons:"Add-ons", queue:"Queue", settings:"Settings"};
+const TABS = {updates:"Updates & versions", addons:"Add-ons", files:"Files", queue:"Queue", settings:"Settings"};
 state.tab = TABS[location.hash.slice(1)] ? location.hash.slice(1) : "updates";
 state.queue = {items:[], jobs:[]};
 function drawTabs(){
@@ -119,12 +123,14 @@ function drawTabs(){
     k==="queue"&&(n||busy)?` <span class="pill ${n?"acc":"warn"}">${n?n:busy+" running"}</span>`:""}</button>`).join("");
 }
 function setTab(t){
+  if(t!==state.tab && !filesCanLeave()) return drawTabs();
   state.tab = t; history.replaceState(null, "", "#"+t); drawTabs();
   if(t==="queue" || t==="settings" || state.plan) renderView();
 }
 window.addEventListener("hashchange", ()=>{ const t=location.hash.slice(1); if(TABS[t] && t!==state.tab) setTab(t); });
 function renderView(){
   if(state.tab==="settings") renderSettings();
+  else if(state.tab==="files") renderFiles();
   else if(state.tab==="queue") renderQueue();
   else if(state.tab==="addons") renderAddons();
   else { render(); loadJobs(); }
@@ -188,6 +194,7 @@ async function checkNow(){
   b.disabled=false; b.textContent="Check now";
 }
 async function select(id, refresh){
+  if(id!==state.sel && !filesCanLeave()) return;
   state.sel = id;
   if(state.plan && state.plan.id!==id) state.target=null;
   document.querySelectorAll(".srv").forEach(e=>e.classList.toggle("sel", e.getAttribute("onclick").includes(id)));
@@ -836,6 +843,7 @@ async function renderSettings(){
         :k==="archive"&&a.bytes?`<button class="danger" onclick="cleanArea('archive')">Delete archives</button>`
         :k==="staging"&&a.bytes?`<button onclick="cleanArea('staging')">Clean up</button>`
         :k==="cache"&&a.bytes?`<button onclick="cleanArea('cache')">Empty</button>`
+        :k==="file-history"&&a.bytes?`<button class="danger" onclick="cleanArea('file-history')">Delete</button>`
         :k==="disabled"&&a.bytes?`<span class="mut small">delete them under Add-ons → Removed add-ons</span>`:""}</td></tr>`;
   };
   $("#detail").innerHTML = `
@@ -877,6 +885,7 @@ async function renderSettings(){
     <table>${area("rollback","Rollback copies","old jars and settings folders, for Roll back")}
       ${area("disabled","Removed add-ons","jars you can put back")}
       ${area("archive","Archived settings folders","from deleting a removed add-on")}
+      ${area("file-history","Earlier versions of edited files","kept by the Files tab, up to 20 per file")}
       ${area("cache","Download cache",`jars kept for ${st.cache?st.cache.hours:24} h${st.cache&&st.cache.count?` (${st.cache.count} file${st.cache.count===1?"":"s"})`:""}`)}
       ${area("staging","Leftover downloads","from interrupted jobs")}</table>
   </div>`;
@@ -897,9 +906,133 @@ async function cleanArea(area){
     const k = prompt("Keep how many of the newest rollback copies per server? (0 deletes them all; Roll back then can't undo those jobs)", "2");
     if(k===null) return;
     body.keep = +k;
-  } else if(!confirm(area==="archive"?"Delete every archived settings folder?":area==="cache"?"Empty the download cache? The next jobs download their files again.":"Delete the leftover downloads?")) return;
+  } else if(!confirm(area==="file-history"?"Delete every earlier version kept for edited files? You can't restore them afterwards.":area==="archive"?"Delete every archived settings folder?":area==="cache"?"Empty the download cache? The next jobs download their files again.":"Delete the leftover downloads?")) return;
   try{ const r = await api("/api/storage/clean", body); alert(`Freed ${fmtBytes(r.freed)}.`); }catch(e){ return alert(e.message); }
   renderSettings();
+}
+
+// ---------------------------------------------------------------- Files tab
+state.files = {sid:null, path:"", list:null, filter:"", open:null};
+const fmtTime = t => t ? new Date(t*1000).toLocaleString([], {year:"numeric", month:"short", day:"numeric", hour:"2-digit", minute:"2-digit"}) : "";
+const filesDirty = () => { const o = state.files.open; return !!(o && $("#fedit") && $("#fedit").value !== o.text); };
+function filesCanLeave(){ return !filesDirty() || confirm("You have unsaved changes in "+state.files.open.path+". Leave without saving?"); }
+window.addEventListener("beforeunload", e => { if(filesDirty()){ e.preventDefault(); e.returnValue = ""; } });
+function renderFiles(){
+  const f = state.files, p = state.plan;
+  if(!p) return;
+  if(f.sid !== p.id){ f.sid = p.id; f.path = ""; f.list = null; f.open = null; f.filter = ""; }
+  if(f.open) return drawEditor();
+  if(!f.list || f.list.path !== f.path) return loadDir(f.path);
+  drawDir();
+}
+async function loadDir(path){
+  const f = state.files, p = state.plan;
+  $("#detail").innerHTML = `<div class="card empty">Loading ${esc(path||p.name)}…</div>`;
+  try{ f.list = await api(`/api/servers/${p.id}/files?${new URLSearchParams({path})}`); f.path = f.list.path; }
+  catch(e){ $("#detail").innerHTML = `<div class="card bad">${esc(e.message)}</div>`; return; }
+  if(state.tab==="files" && state.plan && state.plan.id===p.id) drawDir();
+}
+function crumbs(path, last){
+  const parts = path ? path.split("/") : [];
+  return `<a href="#" onclick="openDir('');return false">${esc(state.plan.name)}</a>` + parts.map((x,i)=>
+    ` / ${i===parts.length-1 && !last ? `<b>${esc(x)}</b>` : `<a href="#" onclick="openDir('${esc(parts.slice(0,i+1).join("/"))}');return false">${esc(x)}</a>`}`).join("");
+}
+function openDir(path){ state.files.open = null; state.files.filter = ""; loadDir(path); }
+function drawDir(){
+  const f = state.files, l = f.list;
+  $("#detail").innerHTML = `<div class="card">
+    <div class="row"><h2 style="margin:0;flex:1">Files</h2>
+      <input type="text" id="ffilter" placeholder="Filter this folder" value="${esc(f.filter)}" oninput="state.files.filter=this.value;drawRows()"></div>
+    <div class="small" style="margin:6px 0 10px">${crumbs(f.path)}</div>
+    <table class="flist"><thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead><tbody id="frows"></tbody></table>
+    ${l.truncated?`<div class="warn small">Showing the first ${l.entries.length} entries.</div>`:""}
+    <div class="mut small" style="margin-top:8px">Text config files open in the editor. Every save keeps the previous version, which you can restore from the file's history.</div>
+  </div>`;
+  drawRows();
+}
+function drawRows(){
+  const f = state.files, q = f.filter.toLowerCase(), el = $("#frows");
+  if(!el) return;
+  const rows = f.list.entries.filter(e=>!q || e.name.toLowerCase().includes(q));
+  const join = n => (f.path ? f.path + "/" : "") + n;
+  el.innerHTML = `${f.path?`<tr><td colspan="3"><a href="#" onclick="openDir('${esc(f.path.split("/").slice(0,-1).join("/"))}');return false">⬑ ..</a></td></tr>`:""}
+    ${rows.map(e=>`<tr><td>${e.type==="dir"
+        ?`📁 <a href="#" onclick="openDir('${esc(join(e.name))}');return false">${esc(e.name)}</a>`
+        :e.viewable?`📄 <a href="#" onclick="openFile('${esc(join(e.name))}');return false">${esc(e.name)}</a>${e.editable?"":` <span class="pill">read-only</span>`}`
+        :`<span class="mut">▫ ${esc(e.name)}</span>`}</td>
+      <td class="small mut">${e.type==="dir"?"":fmtBytes(e.size)}</td><td class="small mut">${esc(fmtTime(e.mtime))}</td></tr>`).join("")}
+    ${q&&!rows.length?`<tr><td colspan="3" class="mut">Nothing here matches.</td></tr>`:""}`;
+}
+async function openFile(path){
+  const p = state.plan;
+  let r, h;
+  try{ [r, h] = await Promise.all([api(`/api/servers/${p.id}/file?${new URLSearchParams({path})}`),
+                                   api(`/api/servers/${p.id}/file-history?${new URLSearchParams({path})}`)]); }
+  catch(e){ return alert(e.message); }
+  state.files.open = Object.assign(r, {versions:h.versions, loaded:null});
+  drawEditor();
+}
+function drawEditor(text){
+  const o = state.files.open, p = state.plan;
+  $("#detail").innerHTML = `<div class="card">
+    <div class="small" style="margin-bottom:6px">${crumbs(o.path, true)}</div>
+    <div class="row">
+      ${o.editable?"":`<span class="pill">read-only: ${esc(o.readonly_reason||"")}</span>`}
+      <span id="fstate" class="small mut">${o.loaded?`Showing the version from ${esc(o.loaded)}. Save to restore it.`:`${fmtBytes(o.size)} · modified ${esc(fmtTime(o.mtime))}`}</span>
+      <span style="flex:1"></span>
+      ${o.versions.length?`<select onchange="loadVersion(this.value)"><option value="">History (${o.versions.length})…</option>${o.versions.map(v=>`<option value="${esc(v.version)}">${esc(v.version.replace(/^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)$/,"$1-$2-$3 $4:$5:$6"))} · ${fmtBytes(v.size)}</option>`).join("")}</select>`:""}
+      <button onclick="reloadFile()">Reload</button>
+      <button onclick="closeFile()">Close</button>
+      ${o.editable?`${p.running?`<button onclick="saveFile(true)">Save and restart</button>`:""}<button class="pri" onclick="saveFile()">Save</button>`:""}
+    </div>
+    ${o.editable&&p.running?`<div class="warn small" style="margin-top:6px">${esc(p.name)} is running. Most plugins only read their config when the server starts, and some rewrite it when it stops, so restart after saving.</div>`:""}
+    <textarea class="editor" id="fedit" spellcheck="false" ${o.editable?"":"readonly"} style="margin-top:8px"></textarea>
+    <div class="row small mut"><span id="fpos">Ln 1, Col 1</span><span style="flex:1"></span><span id="fdirty" class="warn"></span></div>
+  </div>`;
+  const ta = $("#fedit");
+  ta.value = text!=null ? text : o.text;
+  const upd = () => {
+    const before = ta.value.slice(0, ta.selectionStart), ln = before.split("\n").length;
+    $("#fpos").textContent = `Ln ${ln}, Col ${before.length - before.lastIndexOf("\n")}`;
+    $("#fdirty").textContent = ta.value !== o.text ? "Unsaved changes" : "";
+  };
+  ta.addEventListener("keyup", upd); ta.addEventListener("click", upd); ta.addEventListener("input", upd);
+  ta.addEventListener("keydown", e => {
+    if(e.key==="Tab" && !ta.readOnly){ e.preventDefault(); ta.setRangeText("  ", ta.selectionStart, ta.selectionEnd, "end"); upd(); }
+    if((e.ctrlKey||e.metaKey) && e.key.toLowerCase()==="s"){ e.preventDefault(); if(o.editable) saveFile(); }
+  });
+  upd();
+}
+async function loadVersion(v){
+  if(!v) return;
+  const o = state.files.open;
+  if(filesDirty() && !confirm("Replace your unsaved changes with that older version?")) return drawEditor($("#fedit").value);
+  try{ const r = await api(`/api/servers/${state.plan.id}/file-history?${new URLSearchParams({path:o.path, version:v})}`); o.loaded = v.replace(/^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)$/,"$1-$2-$3 $4:$5"); drawEditor(r.text); }
+  catch(e){ alert(e.message); }
+}
+async function reloadFile(){
+  if(filesDirty() && !confirm("Throw away your unsaved changes and load the file again?")) return;
+  await openFile(state.files.open.path);
+}
+function closeFile(){
+  if(!filesCanLeave()) return;
+  const path = state.files.open.path;
+  state.files.open = null;
+  loadDir(path.split("/").slice(0,-1).join("/"));
+}
+async function saveFile(restart, force){
+  const o = state.files.open, p = state.plan, text = $("#fedit").value;
+  let r;
+  try{ r = await api(`/api/servers/${p.id}/file`, {path:o.path, text, base_sha:o.sha, force:!!force}); }
+  catch(e){
+    if(/^not saved: it /.test(e.message) && confirm(e.message.replace(/^not saved: /, "The file ")+"\n\nSave it anyway?")) return saveFile(restart, true);
+    return alert(e.message);
+  }
+  Object.assign(o, {text, sha:r.sha, mtime:r.mtime, size:new Blob([text]).size, loaded:null});
+  try{ o.versions = (await api(`/api/servers/${p.id}/file-history?${new URLSearchParams({path:o.path})}`)).versions; }catch(e){}
+  drawEditor();
+  $("#fstate").innerHTML = `<span class="ok">Saved</span>${r.backup?" · the previous version is in History":""}`;
+  if(restart) power("restart");
 }
 async function rollback(job, mcChanged){
   let force=false;

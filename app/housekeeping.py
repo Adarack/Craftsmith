@@ -4,7 +4,7 @@ import calendar, datetime, os, shutil, time, zipfile
 
 import config, crafty, dlcache, inventory, planner, settings, store
 
-AREAS = ("rollback", "disabled", "archive", "staging")
+AREAS = ("rollback", "disabled", "archive", "file-history", "staging")
 
 
 def _size(path):
@@ -66,6 +66,12 @@ def clean(area, keep=None, sid=None):
     elif area == "cache":
         freed = dlcache.size()[0]
         shutil.rmtree(dlcache.folder(), ignore_errors=True)
+    elif area == "file-history":
+        for s in (os.listdir(base) if os.path.isdir(base) else []):
+            if sid and s != sid:
+                continue
+            freed += _size(os.path.join(base, s))
+            shutil.rmtree(os.path.join(base, s), ignore_errors=True)
     elif area == "archive":
         for s in (os.listdir(base) if os.path.isdir(base) else []):
             if sid and s != sid:

@@ -9,7 +9,7 @@ os.environ["DATA_DIR"] = os.path.join(TMP, "data")
 os.makedirs(os.environ["DATA_DIR"], exist_ok=True)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
 
-import addons, crafty, dlcache, housekeeping, jobs, net, planner, server, settings, sources, store  # noqa: E402
+import addons, crafty, dlcache, files, housekeeping, jobs, net, planner, server, settings, sources, store  # noqa: E402
 
 SID = "11111111-2222-3333-4444-555555555555"
 
@@ -373,6 +373,92 @@ class TestBatchUsesCache(WithWorld):
         _, logs2 = self.apply({"installs": [{"source": "modrinth", "ref": "e", "key": "e1"}]}, 111)
         self.assertEqual(len(calls), 1)
         self.assertTrue(any("from the download cache" in l for l in logs2), logs2)
+
+
+class TestFiles(WithWorld):
+    def write(self, rel, data):
+        p = os.path.join(self.w.sdir, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb" if isinstance(data, bytes) else "w") as f:
+            f.write(data)
+        return p
+
+    def test_stays_inside_the_server_folder(self):
+        outside = tempfile.mkdtemp(dir=TMP)
+        with open(os.path.join(outside, "secret.yml"), "w") as f:
+            f.write("x: 1")
+        os.symlink(outside, os.path.join(self.w.sdir, "plugins", "link"))
+        for bad in ("../x", "plugins/../../x", "/etc", "plugins/link/secret.yml"):
+            with self.assertRaises(files.FileError, msg=bad):
+                files.read(self.w.server, bad)
+        names = [e["name"] for e in files.listing(self.w.server, "plugins")["entries"]]
+        self.assertNotIn("link", names)  # links aren't listed
+
+    def test_edit_save_history_and_conflict(self):
+        self.write("server.properties", "motd=Hello\n")
+        r = files.read(self.w.server, "server.properties")
+        s1 = files.save(self.w.server, "server.properties", "motd=Hi\n", r["sha"])
+        self.assertTrue(s1["backup"])
+        with self.assertRaisesRegex(files.FileError, "changed on disk"):
+            files.save(self.w.server, "server.properties", "motd=Stale\n", r["sha"])  # opened before the save
+        v = files.history(self.w.server, "server.properties")
+        self.assertEqual(files.old_version(self.w.server, "server.properties", v[0]["version"])["text"], "motd=Hello\n")
+        self.assertEqual(files.read(self.w.server, "server.properties")["text"], "motd=Hi\n")
+
+    def test_history_is_capped(self):
+        p = self.write("plugins/A/config.yml", "v: 0")
+        hd = files._history_dir(self.w.server, "plugins/A/config.yml")
+        os.makedirs(hd, exist_ok=True)
+        for i in range(30):
+            with open(os.path.join(hd, f"2026010{i // 10}-1200{i % 10:02d}.txt"), "w") as f:
+                f.write(str(i))
+        files.save(self.w.server, "plugins/A/config.yml", "v: 1", files.read(self.w.server, "plugins/A/config.yml")["sha"])
+        self.assertEqual(len(os.listdir(hd)), files.KEEP_VERSIONS)
+
+    def test_checks_json_and_yaml(self):
+        self.write("ops.json", "[]")
+        sha = files.read(self.w.server, "ops.json")["sha"]
+        with self.assertRaisesRegex(files.FileError, "valid JSON"):
+            files.save(self.w.server, "ops.json", "[1,", sha)
+        sha2 = files.save(self.w.server, "ops.json", "[1,", sha, force=True)["sha"]  # "save anyway"
+        self.assertEqual(files.read(self.w.server, "ops.json")["sha"], sha2)
+        self.write("plugins/A/x.yml", "a:\n  b: 1\n")
+        with self.assertRaisesRegex(files.FileError, "tab"):
+            files.save(self.w.server, "plugins/A/x.yml", "a:\n\tb: 1\n", files.read(self.w.server, "plugins/A/x.yml")["sha"])
+
+    def test_binary_logs_and_jars_are_not_editable(self):
+        self.write("logs/latest.log", "[INFO] hi")
+        r = files.read(self.w.server, "logs/latest.log")
+        self.assertFalse(r["editable"])
+        with self.assertRaises(files.FileError):
+            files.save(self.w.server, "logs/latest.log", "x", r["sha"])
+        self.write("plugins/A/data.yml", b"\x00\x01binary")
+        with self.assertRaisesRegex(files.FileError, "binary"):
+            files.read(self.w.server, "plugins/A/data.yml")
+        with self.assertRaises(files.FileError):
+            files.read(self.w.server, "plugins/B.jar")
+
+    def test_through_the_http_handler(self):
+        """Goes through the real request dispatcher (a local variable once shadowed the files module)."""
+        self.write("server.properties", "motd=A\n")
+        h = server.H.__new__(server.H)
+        sent = []
+        h._send = lambda code, body, ctype=None: sent.append((code, body))
+        h._dispatch("GET", f"/api/servers/{SID}/files", {"path": ""})
+        h._dispatch("GET", f"/api/servers/{SID}/file", {"path": "server.properties"})
+        sha = sent[-1][1]["sha"]
+        h._body = lambda: {"path": "server.properties", "text": "motd=B\n", "base_sha": sha}
+        h._dispatch("POST", f"/api/servers/{SID}/file", {})
+        h._dispatch("GET", f"/api/servers/{SID}/file-history", {"path": "server.properties"})
+        self.assertEqual([c for c, _ in sent], [200, 200, 200, 200])
+        self.assertIn("server.properties", [e["name"] for e in sent[0][1]["entries"]])
+        self.assertEqual(len(sent[3][1]["versions"]), 1)
+
+    def test_keeps_owner_and_mode(self):
+        p = self.write("plugins/A/perm.yml", "x: 1")
+        os.chmod(p, 0o640)
+        files.save(self.w.server, "plugins/A/perm.yml", "x: 2", files.read(self.w.server, "plugins/A/perm.yml")["sha"])
+        self.assertEqual(os.stat(p).st_mode & 0o777, 0o640)
 
 
 class TestPurge(WithWorld):

@@ -2,7 +2,7 @@
 import datetime, json, os, re, threading, time, traceback, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import addons, config, crafty, dlcache, housekeeping, jobs, net, planner, settings, sources, store
+import addons, config, crafty, dlcache, files, housekeeping, jobs, net, planner, settings, sources, store
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _plans = {}  # (sid, target) -> (time, plan)
@@ -544,12 +544,21 @@ class H(BaseHTTPRequestHandler):
             if a.get("refresh") == "1":
                 net.fresh()  # Refresh is a check for updates: ask the sources again
             return self._send(200, cached_plan(sid, a.get("target") or None, refresh=a.get("refresh") == "1"))
+        if method == "GET" and sub in ("files", "file", "file-history"):
+            server = get_server(sid)
+            if sub == "files":
+                return self._send(200, files.listing(server, a.get("path", "")))
+            if sub == "file":
+                return self._send(200, files.read(server, a.get("path", "")))
+            if a.get("version"):
+                return self._send(200, files.old_version(server, a.get("path", ""), a["version"]))
+            return self._send(200, {"versions": files.history(server, a.get("path", ""))})
         if method == "GET" and sub == "jobs":
             return self._send(200, {"jobs": store.jobs(sid), "rollbacks": jobs.rollbacks(sid)})
         if method == "GET" and sub == "backups":
             conf = crafty.pick_backup(sid, lambda m: None, create=False)
-            files = sorted((str(f).rsplit("/", 1)[-1] for f in crafty.backup_files(sid, conf["backup_id"])), reverse=True) if conf else []
-            return self._send(200, {"config": conf, "files": files[:30]})
+            zips = sorted((str(f).rsplit("/", 1)[-1] for f in crafty.backup_files(sid, conf["backup_id"])), reverse=True) if conf else []
+            return self._send(200, {"config": conf, "files": zips[:30]})
         if method != "POST":
             raise KeyError(path)
         b = self._body()
@@ -566,6 +575,10 @@ class H(BaseHTTPRequestHandler):
                                                 "backup": b.get("backup", True) is not False,
                                                 "start_after": b.get("start_after", "auto")})
             return self._send(200, {"job": jid})
+        if sub == "file":
+            if not isinstance(b.get("text"), str):
+                raise ValueError("text is required")
+            return self._send(200, files.save(server, b.get("path", ""), b["text"], b.get("base_sha") or "", bool(b.get("force"))))
         if sub == "install":
             if b.get("source") not in sources.SOURCES or not b.get("ref") or not b.get("key"):
                 raise ValueError("source, ref and key are required")
@@ -574,12 +587,12 @@ class H(BaseHTTPRequestHandler):
                 "source": b["source"], "ref": str(b["ref"]), "key": str(b["key"]),
                 "restart": bool(b.get("restart")), "backup": bool(b.get("backup"))})})
         if sub == "remove":
-            files = [str(f) for f in b.get("files") or []]
-            if not files:
+            names = [str(f) for f in b.get("files") or []]
+            if not names:
                 raise ValueError("files is required")
             forget(sid)
             return self._send(200, {"job": jobs.submit(server, "remove", {
-                "files": files, "restart": bool(b.get("restart")), "backup": bool(b.get("backup"))})})
+                "files": names, "restart": bool(b.get("restart")), "backup": bool(b.get("backup"))})})
         if sub == "purge":
             r = housekeeping.purge(server, b["file"], b.get("folder") or "keep")
             refresh_later(sid)
