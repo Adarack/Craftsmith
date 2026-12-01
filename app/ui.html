@@ -835,6 +835,7 @@ async function renderSettings(){
         k==="rollback"?`<button onclick="cleanArea('rollback')">Keep only the newest…</button>`
         :k==="archive"&&a.bytes?`<button class="danger" onclick="cleanArea('archive')">Delete archives</button>`
         :k==="staging"&&a.bytes?`<button onclick="cleanArea('staging')">Clean up</button>`
+        :k==="cache"&&a.bytes?`<button onclick="cleanArea('cache')">Empty</button>`
         :k==="disabled"&&a.bytes?`<span class="mut small">delete them under Add-ons → Removed add-ons</span>`:""}</td></tr>`;
   };
   $("#detail").innerHTML = `
@@ -866,11 +867,17 @@ async function renderSettings(){
     <div class="row" style="margin-top:6px">Save a plugin's settings folder with the rollback when it's at most <input type="number" id="cmb" min="0" max="2048" value="${s.config_snapshot_mb}" style="width:80px"> MB <span class="mut small">(0 = never)</span></div>
     <div class="mut small" style="margin-top:4px">Roll back then puts the settings back too, which matters when a newer version rewrote its config.</div>
   </div>
+  <div class="card"><h2>Download cache</h2>
+    <div class="row">Reuse a downloaded plugin or server jar for <input type="number" id="dlh" min="0" max="720" value="${s.download_cache_hours}" style="width:80px"> hours <span class="mut small">(0 = download every time)</span></div>
+    <div class="mut small" style="margin-top:4px">So a batch over several servers downloads each file once. Files with a checksum are checked again before reuse.
+      Checking for updates (Check now, Refresh, the schedule) never uses it, and always asks the sources again.</div>
+  </div>
   <div class="row" style="justify-content:flex-end;margin-bottom:14px"><span id="saved" class="ok small"></span><button class="pri" onclick="saveSettings()">Save settings</button></div>
   <div class="card"><h2>Storage <span class="mut small">Craftsmith's data folder</span></h2>
     <table>${area("rollback","Rollback copies","old jars and settings folders, for Roll back")}
       ${area("disabled","Removed add-ons","jars you can put back")}
       ${area("archive","Archived settings folders","from deleting a removed add-on")}
+      ${area("cache","Download cache",`jars kept for ${st.cache?st.cache.hours:24} h${st.cache&&st.cache.count?` (${st.cache.count} file${st.cache.count===1?"":"s"})`:""}`)}
       ${area("staging","Leftover downloads","from interrupted jobs")}</table>
   </div>`;
 }
@@ -879,7 +886,8 @@ async function saveSettings(){
   try{
     await api("/api/settings", {backup_mode:bm?bm.value:"own", backup_name:$("#bname").value, backup_keep:+$("#bkeep").value,
       warn_seconds:+$("#wsec").value, warn_message:$("#wmsg").value, warn_proxy_command:$("#wproxy").value,
-      notify_jobs:$("#notify").checked, keep_rollbacks:+$("#krb").value, config_snapshot_mb:+$("#cmb").value});
+      notify_jobs:$("#notify").checked, keep_rollbacks:+$("#krb").value, config_snapshot_mb:+$("#cmb").value,
+      download_cache_hours:+$("#dlh").value});
   }catch(e){ return alert(e.message); }
   $("#saved").textContent = "Saved"; setTimeout(()=>{ if($("#saved")) $("#saved").textContent=""; }, 3000);
 }
@@ -889,7 +897,7 @@ async function cleanArea(area){
     const k = prompt("Keep how many of the newest rollback copies per server? (0 deletes them all; Roll back then can't undo those jobs)", "2");
     if(k===null) return;
     body.keep = +k;
-  } else if(!confirm(area==="archive"?"Delete every archived settings folder?":"Delete the leftover downloads?")) return;
+  } else if(!confirm(area==="archive"?"Delete every archived settings folder?":area==="cache"?"Empty the download cache? The next jobs download their files again.":"Delete the leftover downloads?")) return;
   try{ const r = await api("/api/storage/clean", body); alert(`Freed ${fmtBytes(r.freed)}.`); }catch(e){ return alert(e.message); }
   renderSettings();
 }

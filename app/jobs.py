@@ -1,7 +1,7 @@
 """Background jobs: apply updates, roll back, and server power actions. One job at a time."""
 import json, os, queue, re, shutil, threading, time, zipfile
 
-import config, crafty, inventory, net, planner, settings, sources, store
+import config, crafty, dlcache, inventory, net, planner, settings, sources, store
 
 _q = queue.Queue()
 on_finished = None  # set by server.py: called with the server id after every job, in its own thread
@@ -514,16 +514,18 @@ def _apply(jid, server, req, log):
     try:
         prog.set("download", 0)
         if srv:
-            log(f"Downloading {srv['filename']}")
-            net.download(srv["url"], os.path.join(stage, "server.jar"), srv["hashes"])
+            hit = dlcache.fetch(srv["url"], os.path.join(stage, "server.jar"), srv["hashes"],
+                                f"{srv['project']} {srv['version']} b{srv['build']}")
+            log(f"{'Reused' if hit else 'Downloaded'} {srv['filename']}" + (" from the download cache" if hit else ""))
             if not zipfile.is_zipfile(os.path.join(stage, "server.jar")):
                 raise RuntimeError("downloaded server jar isn't a jar")
             done_dl += 1
         for x, c, _ in items:
             prog.set("download", done_dl / n_dl)
             dest = os.path.join(stage, "p_" + x["file"])
-            log(f"Downloading {x['name']} {c['version']}" + ("" if c.get("hashes") else " (source gives no checksum)"))
-            net.download(c["url"], dest, c.get("hashes"))
+            hit = dlcache.fetch(c["url"], dest, c.get("hashes"), c.get("version"))
+            log(f"{'Reused' if hit else 'Downloaded'} {x['name']} {c['version']}" + (" from the download cache" if hit else "")
+                + ("" if c.get("hashes") else " (source gives no checksum)"))
             got = _plugin_name_in(dest)
             if not got:
                 raise RuntimeError(f"{x['name']}: the download isn't a plugin jar")
@@ -536,8 +538,9 @@ def _apply(jid, server, req, log):
             prog.set("download", done_dl / n_dl)
             dest = os.path.join(stage, f"a_{k}.jar")
             a.append(dest)
-            log(f"Downloading {spec.get('title') or spec['ref']} {c['version']} (new)" + ("" if c.get("hashes") else " (source gives no checksum)"))
-            net.download(c["url"], dest, c.get("hashes"))
+            hit = dlcache.fetch(c["url"], dest, c.get("hashes"), c.get("version"))
+            log(f"{'Reused' if hit else 'Downloaded'} {spec.get('title') or spec['ref']} {c['version']} (new)"
+                + (" from the download cache" if hit else "") + ("" if c.get("hashes") else " (source gives no checksum)"))
             d = inventory.read_descriptor(dest)
             if not d or not d.get("name"):
                 raise RuntimeError(f"{spec.get('title') or spec['ref']}: the download isn't a plugin jar")

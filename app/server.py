@@ -2,7 +2,7 @@
 import datetime, json, os, re, threading, time, traceback, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import addons, config, crafty, housekeeping, jobs, net, planner, settings, sources, store
+import addons, config, crafty, dlcache, housekeeping, jobs, net, planner, settings, sources, store
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _plans = {}  # (sid, target) -> (time, plan)
@@ -271,10 +271,14 @@ def queue_tick(now=None):
 
 def queue_scheduler():
     time.sleep(15)
+    pruned = 0
     while True:
         try:
             if crafty.configured():
                 queue_tick()
+            if time.time() - pruned > 3600:
+                dlcache.prune()
+                pruned = time.time()
         except Exception:
             traceback.print_exc()
         time.sleep(30)
@@ -537,6 +541,8 @@ class H(BaseHTTPRequestHandler):
             raise KeyError(path)
         sid, sub = m.group(1), m.group(2)
         if method == "GET" and sub is None:
+            if a.get("refresh") == "1":
+                net.fresh()  # Refresh is a check for updates: ask the sources again
             return self._send(200, cached_plan(sid, a.get("target") or None, refresh=a.get("refresh") == "1"))
         if method == "GET" and sub == "jobs":
             return self._send(200, {"jobs": store.jobs(sid), "rollbacks": jobs.rollbacks(sid)})

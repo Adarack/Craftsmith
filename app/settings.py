@@ -20,7 +20,8 @@ DEFAULTS = {
     "warn_proxy_command": "",
     "notify_jobs": True,  # post job results to DISCORD_WEBHOOK_URL
     "keep_rollbacks": config.KEEP_ROLLBACKS,
-    "config_snapshot_mb": 50,  # copy a plugin's settings folder into the rollback when it's at most this big
+    "config_snapshot_mb": 50,
+    "download_cache_hours": 24,  # reuse a downloaded jar for this long (0 = no cache)  # copy a plugin's settings folder into the rollback when it's at most this big
     "schedule": {"enabled": False, "time": "04:00", "when_empty": True, "window_minutes": 120},
 }
 
@@ -43,7 +44,7 @@ def _check(k, v):
     if isinstance(d, int):
         v = int(v)
         lo, hi = {"backup_keep": (1, 100), "warn_seconds": (0, 900), "keep_rollbacks": (1, 100),
-                  "config_snapshot_mb": (0, 2048)}.get(k, (0, 10 ** 6))
+                  "config_snapshot_mb": (0, 2048), "download_cache_hours": (0, 720)}.get(k, (0, 10 ** 6))
         if not lo <= v <= hi:
             raise ValueError(f"{k} must be between {lo} and {hi}")
         return v

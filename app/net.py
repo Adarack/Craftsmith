@@ -4,7 +4,8 @@ import hashlib, json, os, ssl, time, urllib.error, urllib.parse, urllib.request
 import config
 
 UA = f"Craftsmith/{config.VERSION} (+https://github.com/Adarack/Craftsmith)"
-_cache = {}  # url -> (expires, data)
+_cache = {}  # url -> (expires, data, fetched)
+_fresh_since = 0.0  # cached answers older than this aren't used (see fresh())
 
 
 class HttpError(Exception):
@@ -41,12 +42,20 @@ def request(url, method="GET", body=None, headers=None, timeout=30, context=None
 def get_json(url, ttl=0, headers=None):
     """GET with an optional in-memory cache (ttl seconds)."""
     now = time.time()
-    if ttl and url in _cache and _cache[url][0] > now:
-        return _cache[url][1]
+    hit = _cache.get(url)
+    if ttl and hit and hit[0] > now and hit[2] >= _fresh_since:
+        return hit[1]
     data = request(url, headers=headers)
     if ttl:
-        _cache[url] = (now + ttl, data)
+        _cache[url] = (now + ttl, data, now)
     return data
+
+
+def fresh():
+    """From now on, ignore everything cached so far (a check for updates asks the sources again).
+    Answers fetched after this are cached as usual."""
+    global _fresh_since
+    _fresh_since = time.time()
 
 
 def post_json(url, body, headers=None):

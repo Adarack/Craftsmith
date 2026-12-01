@@ -2,14 +2,14 @@
 
 A fake server folder with tiny plugin jars stands in for a real one; Crafty calls and the plugin
 sources are replaced with stand-ins that serve local jars."""
-import datetime, json, os, shutil, sys, tempfile, unittest, zipfile
+import datetime, json, os, shutil, sys, tempfile, time, unittest, zipfile
 
 TMP = tempfile.mkdtemp(prefix="craftsmith-test-")
 os.environ["DATA_DIR"] = os.path.join(TMP, "data")
 os.makedirs(os.environ["DATA_DIR"], exist_ok=True)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
 
-import addons, crafty, housekeeping, jobs, net, planner, server, settings, sources, store  # noqa: E402
+import addons, crafty, dlcache, housekeeping, jobs, net, planner, server, settings, sources, store  # noqa: E402
 
 SID = "11111111-2222-3333-4444-555555555555"
 
@@ -289,6 +289,90 @@ class TestBackupWait(unittest.TestCase):
         crafty.action = fail
         with self.assertRaisesRegex(crafty.CraftyError, "new.zip"):
             crafty.run_backup(SID, lambda m: None)
+
+
+class TestDownloadCache(unittest.TestCase):
+    def setUp(self):
+        shutil.rmtree(dlcache.folder(), ignore_errors=True)
+        self.src = tempfile.mkdtemp(dir=TMP)
+        self.calls = []
+        self.saved = net.download
+
+        def download(url, dest, hashes=None, headers=None, timeout=300):
+            self.calls.append(url)
+            shutil.copyfile(url[len("file://"):], dest)
+            got = net.file_hashes(dest)
+            for k, v in (hashes or {}).items():
+                if v and got[k] != v:
+                    os.remove(dest)
+                    raise ValueError("mismatch")
+            return got
+        net.download = download
+        self.jar = os.path.join(self.src, "P-1.0.jar")
+        make_jar(self.jar, "P", "1.0")
+        self.url = "file://" + self.jar
+        self.sha = net.file_hashes(self.jar)["sha256"]
+        settings.update({"download_cache_hours": 24})
+
+    def tearDown(self):
+        net.download = self.saved
+        settings.update({"download_cache_hours": 24})
+
+    def get(self, hashes=None, version="1.0"):
+        dest = os.path.join(tempfile.mkdtemp(dir=TMP), "out.jar")
+        hit = dlcache.fetch(self.url, dest, hashes, version)
+        self.assertEqual(net.file_hashes(dest)["sha256"], self.sha)
+        return hit
+
+    def test_second_server_reuses_the_download(self):
+        self.assertEqual([self.get({"sha256": self.sha}) for _ in range(4)], [False, True, True, True])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_damaged_cached_copy_is_fetched_again(self):
+        self.get({"sha256": self.sha})
+        with open(os.path.join(dlcache.folder(), dlcache.key(self.url, {"sha256": self.sha})), "ab") as f:
+            f.write(b"junk")
+        self.assertFalse(self.get({"sha256": self.sha}))
+        self.assertEqual(len(self.calls), 2)
+
+    def test_no_checksum_is_keyed_by_version(self):
+        self.assertEqual([self.get(None, "1.0"), self.get(None, "1.0"), self.get(None, "1.1")], [False, True, False])
+
+    def test_expires_and_can_be_switched_off(self):
+        self.get({"sha256": self.sha})
+        p = os.path.join(dlcache.folder(), dlcache.key(self.url, {"sha256": self.sha}))
+        os.utime(p, (time.time() - 25 * 3600, time.time() - 25 * 3600))
+        self.assertFalse(self.get({"sha256": self.sha}))  # older than 24 h: downloaded again
+        settings.update({"download_cache_hours": 0})
+        self.assertFalse(self.get({"sha256": self.sha}))
+        self.assertEqual(os.listdir(dlcache.folder()) if os.path.isdir(dlcache.folder()) else [], [])
+
+    def test_refresh_asks_the_sources_again(self):
+        saved, calls = net.request, []
+        net.request = lambda url, **k: calls.append(url) or {"n": len(calls)}
+        try:
+            net.get_json("https://example.invalid/x", 3600)
+            net.get_json("https://example.invalid/x", 3600)
+            self.assertEqual(len(calls), 1)  # cached
+            net.fresh()
+            net.get_json("https://example.invalid/x", 3600)
+            net.get_json("https://example.invalid/x", 3600)
+            self.assertEqual(len(calls), 2)  # fetched again once, then cached again
+        finally:
+            net.request = saved
+
+
+class TestBatchUsesCache(WithWorld):
+    def test_jobs_reuse_downloads(self):
+        shutil.rmtree(dlcache.folder(), ignore_errors=True)
+        calls = []
+        dl = net.download
+        net.download = lambda url, dest, hashes=None, **k: (calls.append(url), dl(url, dest, hashes))[1]
+        _, logs1 = self.apply({"installs": [{"source": "modrinth", "ref": "e", "key": "e1"}]}, 110)
+        os.remove(os.path.join(self.w.sdir, "plugins", "E-1.0.jar"))
+        _, logs2 = self.apply({"installs": [{"source": "modrinth", "ref": "e", "key": "e1"}]}, 111)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(any("from the download cache" in l for l in logs2), logs2)
 
 
 class TestPurge(WithWorld):

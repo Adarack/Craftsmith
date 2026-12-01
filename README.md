@@ -80,6 +80,10 @@ don't support yet. The world gets upgraded on the first start and can't be downg
   list them) to the same job.
 - **Survives restarts.** Jobs that were waiting or running when Craftsmith stopped are marked
   interrupted (their server isn't left blocked) and can be run again.
+- **Downloads once per batch.** A downloaded plugin or server jar is kept for 24 hours (adjustable in
+  Settings, 0 turns it off) and reused by the other servers' jobs. Files with a checksum are checked
+  again before reuse; files without one (SpigotMC, luckperms.net) are kept per version. Checking for
+  updates (Check now, Refresh, the schedule) never uses cached answers.
 - **Reports to Discord** (with `DISCORD_WEBHOOK_URL`): each job's changes, failures and new log errors.
 - **Housekeeping.** Settings shows what rollback copies, removed add-ons, archives and leftovers take up,
   with cleanup. Deleting a removed add-on can keep, archive or delete its settings folder.

@@ -2,7 +2,7 @@
 plus deleting a removed add-on for good, with or without its settings folder."""
 import calendar, datetime, os, shutil, time, zipfile
 
-import config, crafty, inventory, planner, settings, store
+import config, crafty, dlcache, inventory, planner, settings, store
 
 AREAS = ("rollback", "disabled", "archive", "staging")
 
@@ -36,6 +36,8 @@ def usage(names):
                     total += b
                     rows.append({"id": sid, "name": names.get(sid, sid), "bytes": b, "count": len(os.listdir(p))})
         out[area] = {"bytes": total, "servers": rows}
+    b, n = dlcache.size()
+    out["cache"] = {"bytes": b, "servers": [], "count": n, "hours": settings.get()["download_cache_hours"]}
     return out
 
 
@@ -61,6 +63,9 @@ def clean(area, keep=None, sid=None):
             for x in runs[:len(runs) - keep] if keep else runs:
                 freed += _size(os.path.join(d, x))
                 shutil.rmtree(os.path.join(d, x), ignore_errors=True)
+    elif area == "cache":
+        freed = dlcache.size()[0]
+        shutil.rmtree(dlcache.folder(), ignore_errors=True)
     elif area == "archive":
         for s in (os.listdir(base) if os.path.isdir(base) else []):
             if sid and s != sid:
