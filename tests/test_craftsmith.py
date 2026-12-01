@@ -120,12 +120,40 @@ class TestBatch(WithWorld):
         self.assertIn("C.jar", os.listdir(planner.disabled_dir(SID)))
         self.assertEqual(store.links().get("d"), ("modrinth", "d"))
 
+        self.assertEqual([a["new_dirs"] for a in sorted(m["added"], key=lambda a: a["name"])], [["D"], ["E"]])
+
         w.write_conf("v: 2 (rewritten by A 2.0)")
+        for n in ("D", "E"):  # the first start creates the new add-ons' settings folders
+            os.makedirs(os.path.join(w.sdir, "plugins", n))
+            with open(os.path.join(w.sdir, "plugins", n, "config.yml"), "w") as f:
+                f.write("x: 1")
         logs = []
         jobs._rollback(102, w.server, {"job": 101}, logs.append)
         self.assertEqual(w.jars(), ["A-1.0.jar", "B.jar", "C.jar"], logs)
         self.assertEqual(w.conf(), "v: 1")
+        self.assertFalse(os.path.exists(os.path.join(w.sdir, "plugins", "D")))
+        self.assertFalse(os.path.exists(os.path.join(w.sdir, "plugins", "E")))
+        self.assertTrue(os.path.isfile(os.path.join(jobs.rollback_dir(SID, 101), "created-folders", "D", "config.yml")))
+        self.assertTrue(os.path.isdir(os.path.join(w.sdir, "plugins", "A")))  # was there before: stays
         self.assertNotIn("C.jar", os.listdir(planner.disabled_dir(SID)))
+
+    def test_rollback_of_an_older_job_guesses_new_folders_by_age(self):
+        w = self.w
+        res, _ = self.apply({"installs": [{"source": "modrinth", "ref": "e", "key": "e1"}]}, 108)
+        man = os.path.join(jobs.rollback_dir(SID, 108), "manifest.json")
+        m = jobs._read_json(man)
+        for a in m["added"]:
+            a.pop("new_dirs")  # what a job from before this change recorded
+        jobs._write_json(man, m)
+        os.makedirs(os.path.join(w.sdir, "plugins", "E"))
+        with open(os.path.join(w.sdir, "plugins", "E", "config.yml"), "w") as f:
+            f.write("made after the job")
+        old = os.path.join(w.sdir, "plugins", "A", "config.yml")
+        os.utime(old, (m["time"] - 3600, m["time"] - 3600))  # A's folder predates the job
+        self.assertEqual(jobs._created_since(w.sdir, ["E", "A", "missing"], m["time"]), ["E"])
+        jobs._rollback(109, w.server, {"job": 108}, lambda s: None)
+        self.assertFalse(os.path.exists(os.path.join(w.sdir, "plugins", "E")))
+        self.assertTrue(os.path.isdir(os.path.join(w.sdir, "plugins", "A")))
 
     def test_refuses_removing_a_plugin_another_needs(self):
         before = self.w.jars()

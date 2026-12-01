@@ -319,6 +319,21 @@ def _stop(server, log, prog=None):
     return crafty.stop(sid, log, (lambda f: prog.set("stop", f)) if prog else None)
 
 
+def _created_since(sdir, names, t):
+    """For jobs from before Craftsmith recorded new settings folders: a folder counts as created by
+    the job only when every file in it is newer than the job (a folder that was there before would
+    have older files)."""
+    out = []
+    for n in names:
+        d = os.path.join(sdir, "plugins", n)
+        if not n or not os.path.isdir(d) or os.path.islink(d):
+            continue
+        times = [os.path.getmtime(os.path.join(r, f)) for r, _, fs in os.walk(d) for f in fs]
+        if all(ts >= t - 5 for ts in times):
+            out.append(n)
+    return out
+
+
 def _data_dir(sdir, x):
     """A plugin's settings folder name under plugins/ (Paper: its name; Velocity: its id)."""
     for n in (x.get("name"), x.get("id")):
@@ -626,7 +641,10 @@ def _apply(jid, server, req, log):
             shutil.copyfile(staged, tmp)
             _chown_like(tmp, os.path.join(sdir, "plugins"))
             os.replace(tmp, target)
-            manifest["added"].append({"file": fname, "name": d["name"], "version": c["version"]})
+            # settings folders that don't exist yet are the add-on's own: Roll back takes them away too
+            new_dirs = [n for n in dict.fromkeys(x for x in (d.get("name"), d.get("id")) if x)
+                        if not os.path.exists(os.path.join(sdir, "plugins", n))]
+            manifest["added"].append({"file": fname, "name": d["name"], "version": c["version"], "new_dirs": new_dirs})
             log(f"Installed {d['name']} {c['version']} as plugins/{fname}")
             # keep updating it from where it came from (built-in sources already know their plugins)
             if d["name"].lower() not in sources.KNOWN and d["name"].lower() not in store.links():
@@ -744,6 +762,16 @@ def _rollback(jid, server, req, log):
         if os.path.exists(path):
             os.remove(path)
         log(f"Removed {x['name']} (added by job {req['job']})")
+        dirs = x["new_dirs"] if "new_dirs" in x else _created_since(sdir, [x["name"]], m.get("time") or 0)
+        for n in dirs:
+            src = os.path.join(sdir, "plugins", n)
+            if not os.path.isdir(src) or os.path.islink(src):
+                continue
+            dest = os.path.join(rb, "created-folders", n)
+            shutil.rmtree(dest, ignore_errors=True)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.move(src, dest)
+            log(f"Moved {x['name']}'s settings folder plugins/{n} into job {req['job']}'s rollback copy")
     for x in m.get("removed") or []:
         path = os.path.join(sdir, "plugins", x["file"])
         if not os.path.exists(path):
