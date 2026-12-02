@@ -240,6 +240,9 @@ function render(){
       <span class="mut small">${esc(su.channel||"")} · ${esc((su.time||"").slice(0,10))}</span>
       ${su.changes&&su.changes.length?`<ul class="msgs mut small">${su.changes.map(c=>`<li>${esc(c)}</li>`).join("")}</ul>`:""}</div>`
       :`<div class="ok small" style="margin-top:6px">${j.build?"Newest build for "+esc(p.target)+".":""}</div>`}
+    ${p.build_url?(p.update_url_pinned?`<div class="mut small" style="margin-top:6px">Crafty's Update button is pinned to this build.</div>`
+      :`<div class="row small" style="margin-top:6px"><span class="mut">Crafty's Update button: ${p.update_url?`<span class="v">${esc(p.update_url.length>70?p.update_url.slice(0,70)+"…":p.update_url)}</span>`:"not set"}</span>
+        <button onclick="pinUpdate()">Pin it to this build</button></div>`):""}
     ${p.mc_change?`<div class="warn" style="margin-top:6px"><b>Minecraft ${esc(j.mc)} → ${esc(p.target)}.</b> The world gets upgraded on first start and can't go back without restoring the backup.</div>`:""}
     ${msgs(p.hard_blockers,"bad")}${msgs(p.blockers,"bad")}${msgs(p.warnings,"warn")}
   </div>
@@ -274,12 +277,30 @@ function render(){
       ${p.blockers&&p.blockers.length&&p.mc_change?`<label class="bad"><input type="checkbox" id="optForce"> Go ahead despite the blockers</label>`:""}
       <span style="flex:1"></span>
       <span id="queuedNote" class="ok small"></span>
+      ${state.cfg&&state.cfg.sandbox_server&&state.cfg.sandbox_server!==p.id&&!proxy?`<button id="rehBtn" onclick="rehearse()" title="Copy this server into ${esc(srvName(state.cfg.sandbox_server))} and try the change there first">Rehearse on ${esc(srvName(state.cfg.sandbox_server))}</button>`:""}
       <button id="queueBtn" onclick="queueApply()">Add to queue</button>
       <button class="pri" id="applyBtn" onclick="apply()">Apply selected</button>
     </div>
     <div class="mut small">Apply = download + verify → Crafty backup → stop → swap (old files kept for rollback) → start → read the log.
       A version picked under <i>Install version</i> replaces that row's update.</div>
   </div>
+
+  ${(p.expansions||[]).length?`<div class="card"><h2>PlaceholderAPI add-ons <span class="mut small">plugins/PlaceholderAPI/expansions · from eCloud</span></h2>
+    <table><thead><tr><th>Update</th><th>Add-on</th><th>Installed</th><th>eCloud</th><th>Status</th><th>Remove</th></tr></thead><tbody>
+    ${p.expansions.map(e=>{
+      const st = {current:["up to date","ok"], update:["update available","acc"], failed:["failed to load","bad"],
+                  unknown:["not on eCloud","warn"], not_loaded:["not loaded last start","warn"]}[e.status]||[e.status,""];
+      const L = e.latest||{};
+      return `<tr><td>${e.status==="update"?`<input type="checkbox" class="xchk" value="${esc(e.file)}" checked onchange="syncApply()">`:""}</td>
+        <td><b>${esc(L.name||e.name)}</b><div class="mut small">${esc(e.file)}</div>
+          ${e.hooks?`<div class="warn small">hooks into ${esc(e.hooks)}</div>`:""}</td>
+        <td class="v">${esc(e.version||"?")}</td>
+        <td class="v">${esc(L.version||"—")}${L.notes?`<div class="mut small" title="${esc(L.notes)}">${esc(L.notes.slice(0,60))}</div>`:""}</td>
+        <td><span class="pill ${st[1]}">${esc(st[0])}</span>${e.error?`<div class="bad small">${esc(e.error.slice(0,140))}</div>`:""}</td>
+        <td><input type="checkbox" class="xrm" value="${esc(e.file)}" ${e.status==="failed"?"":""} onchange="syncApply()" title="Move it to expansions-disabled"></td></tr>`;}).join("")}
+    </tbody></table>
+    <div class="mut small">Add-on changes go with Apply selected. On their own they don't restart the server: Craftsmith runs <i>/papi reload</i>.
+      Removed add-ons move to plugins/PlaceholderAPI/expansions-disabled.</div></div>`:""}
 
   ${health.length||dups.length?`<div class="card"><h2>Last start <span class="mut small">logs/latest.log${(p.health||{}).started?" · started OK":""}</span></h2>
     ${dups.map(([n,f])=>`<div class="bad">Duplicate plugin <b>${esc(n)}</b>: ${f.map(esc).join(", ")}</div>`).join("")}
@@ -310,9 +331,10 @@ function syncApply(){
     s.classList.toggle("picked", !!s.value);
   });
   const any = pickedPins().length || ($("#srvUpd")&&$("#srvUpd").checked)
-    || [...document.querySelectorAll(".pchk:checked,.rchk:checked")].some(c=>!c.disabled);
+    || [...document.querySelectorAll(".pchk:checked,.rchk:checked,.xchk:checked,.xrm:checked")].some(c=>!c.disabled);
   btn.disabled = !any || (p.hard_blockers||[]).length>0;
   if($("#queueBtn")) $("#queueBtn").disabled = btn.disabled;
+  if($("#rehBtn")) $("#rehBtn").disabled = btn.disabled;
 }
 async function loadJobs(){
   const p = state.plan; if(!p) return;
@@ -344,7 +366,9 @@ function collectApply(){
   const plugins = [...document.querySelectorAll(".pchk:checked")].map(e=>e.value).filter(f=>!(f in pins));
   const replace = [...document.querySelectorAll(".rchk:checked")].map(e=>e.value).filter(f=>!(f in pins));
   const srv = !!($("#srvUpd")&&$("#srvUpd").checked);
-  if(!plugins.length && !replace.length && !srv && !picked.length) return null;
+  const xrm = [...document.querySelectorAll(".xrm:checked")].map(e=>e.value);
+  const expansions = [...document.querySelectorAll(".xchk:checked")].map(e=>e.value).filter(f=>!xrm.includes(f));
+  if(!plugins.length && !replace.length && !srv && !picked.length && !expansions.length && !xrm.length) return null;
   const lines = [], notes = new Set();
   if(srv) lines.push(`Server jar → ${p.server_update.project} ${p.server_update.version} build ${p.server_update.build}`);
   plugins.forEach(f=>{ const x=p.plugins.find(y=>y.file===f); lines.push(`${x.name} ${x.version} → ${x.candidate.version}`); });
@@ -358,8 +382,10 @@ function collectApply(){
     if(opts.indexOf(o)>0) notes.add("Craftsmith keeps offering the newest version. Hold a plugin to stay on the version you picked.");
     lines.push(`${x.name} ${x.version} → ${o.version}${flags.length?"  ["+flags.join(", ")+"]":""}`);
   });
+  expansions.forEach(f=>{ const e=(p.expansions||[]).find(y=>y.file===f); lines.push(`PlaceholderAPI add-on ${(e.latest||{}).name||e.name} ${e.version||"?"} → ${(e.latest||{}).version}`); });
+  xrm.forEach(f=>lines.push(`Remove PlaceholderAPI add-on ${f}`));
   if(p.mc_change) lines.unshift(`!! Minecraft ${p.jar.mc} → ${p.target}: the world is upgraded and can't be downgraded.`);
-  return {lines, notes:[...notes], body:{target:p.target, server_build:srv, plugins, replace, pins,
+  return {lines, notes:[...notes], body:{target:p.target, server_build:srv, plugins, replace, pins, expansions, expansion_removes:xrm,
     backup:$("#optBackup").checked, force:!!($("#optForce")&&$("#optForce").checked)}};
 }
 async function apply(){
@@ -368,6 +394,22 @@ async function apply(){
   const extra = c.notes.length ? "\n\n" + c.notes.join("\n") : "";
   if(!confirm(`Apply to ${p.name}?\n\n${c.lines.join("\n")}${extra}\n\nThe server ${p.running?"will be stopped and started again":"is stopped and will stay stopped"}.`)) return;
   await run(api(`/api/servers/${p.id}/apply`, c.body));
+}
+async function rehearse(){
+  const p = state.plan, c = collectApply();
+  if(!c) return alert("Nothing selected.");
+  const box = srvName(state.cfg.sandbox_server);
+  if(!confirm(`Rehearse on ${box}?\n\n${c.lines.join("\n")}\n\n${box} is overwritten with a copy of ${p.name} (its world, plugins and settings). `
+    + `${p.name} keeps running. In the copy LuckPerms uses a local database and Discord/web-map plugins are left out. `
+    + `The change runs on the copy, ${box} starts, Craftsmith reads its log, then stops it.`)) return;
+  try{ return await run(api(`/api/servers/${p.id}/rehearse`, c.body)); }
+  catch(e){ alert(e.message); }
+}
+async function pinUpdate(){
+  const p = state.plan;
+  if(!confirm(`Point Crafty's Update button for ${p.name} at the build that's installed now?\n\nThen clicking Update in Crafty can't jump to a newer Minecraft version. Craftsmith needs the Config permission in Crafty for this.`)) return;
+  try{ await api(`/api/servers/${p.id}/pin-update`, {}); select(p.id); }
+  catch(e){ alert(e.message); }
 }
 async function queueApply(){
   const p = state.plan, c = collectApply();
@@ -469,15 +511,20 @@ async function loadInstalled(){
     const row = rows.get(k); row.on[s.id] = x; if(!row.store && x.store){ row.store=x.store; row.store_name=x.store_name; }
   }));
   const list = [...rows.values()].sort((a,b)=>a.name.localeCompare(b.name));
+  const vkey = v => String(v||"").replace(/^v/i,"").split(/[\s+(]/)[0];
+  list.forEach(x=>{ const vs = new Set(Object.values(x.on).map(o=>vkey(o.version))); x.differs = vs.size>1;
+    x.newest = [...vs].sort((a,b)=>b.localeCompare(a,undefined,{numeric:true}))[0]; });
   state.addons.rows = list;
   const many = srvs.length>1;
-  $("#ainst").innerHTML = `<h2>Installed add-ons <span class="mut small">${list.length}${many?` across ${srvs.length} servers`:""}</span></h2>
+  const ndiff = list.filter(x=>x.differs).length;
+  $("#ainst").innerHTML = `<h2>Installed add-ons <span class="mut small">${list.length}${many?` across ${srvs.length} servers`:""}</span>
+      ${many&&ndiff?`<span class="pill warn">${ndiff} with different versions</span> <label class="small mut"><input type="checkbox" id="onlyDiff" ${state.addons.onlyDiff?"checked":""} onchange="state.addons.onlyDiff=this.checked;loadInstalled()"> only those</label>`:""}</h2>
     ${r.servers.filter(s=>s.error).map(s=>`<div class="bad small">${esc(srvName(s.id))}: ${esc(s.error)}</div>`).join("")}
     <div style="overflow-x:auto"><table><thead><tr><th>Add-on</th>${srvs.map(s=>`<th>${many?esc(s.name):"Version"}</th>`).join("")}<th>From</th><th></th></tr></thead><tbody>
-    ${list.map((x,i)=>`<tr>
-      <td><b>${esc(x.name)}</b>${x.store?` <a class="small" href="${esc(x.store)}" target="_blank" rel="noopener">${esc(x.store_name||"page")} ↗</a>`:""}
+    ${list.map((x,i)=>(many&&state.addons.onlyDiff&&!x.differs)?"":`<tr>
+      <td><b>${esc(x.name)}</b>${many&&x.differs?` <span class="pill warn" title="Not the same version everywhere">differs</span>`:""}${x.store?` <a class="small" href="${esc(x.store)}" target="_blank" rel="noopener">${esc(x.store_name||"page")} ↗</a>`:""}
         ${many?"":`<div class="mut small">${esc(Object.values(x.on)[0].file)}</div>`}</td>
-      ${srvs.map(s=>`<td class="v" ${x.on[s.id]?`title="${esc(x.on[s.id].file)}"`:""}>${x.on[s.id]?esc(x.on[s.id].version):`<span class="mut">—</span>`}</td>`).join("")}
+      ${srvs.map(s=>`<td class="v ${many&&x.differs&&x.on[s.id]&&vkey(x.on[s.id].version)!==x.newest?"warn":""}" ${x.on[s.id]?`title="${esc(x.on[s.id].file)}${many&&x.differs&&vkey(x.on[s.id].version)!==x.newest?" — older than on another server":""}"`:""}>${x.on[s.id]?esc(x.on[s.id].version):`<span class="mut">—</span>`}</td>`).join("")}
       <td class="small">${x.source?esc(STORE_NAMES[x.source]||x.source):`<span class="mut">unknown</span>`}</td>
       <td style="text-align:right"><button class="danger" onclick="openRemove(${i})">Remove…</button></td></tr>`).join("")}
     </tbody></table></div>
@@ -866,6 +913,18 @@ async function renderSettings(){
     <div class="row" style="margin-top:6px">Proxy broadcast command <input type="text" id="wproxy" value="${esc(s.warn_proxy_command)}" placeholder="e.g. alert {msg}" style="width:220px">
       <span class="mut small">Velocity has none built in. Empty: the countdown goes to the backend servers that have players.</span></div>
   </div>
+  <div class="card"><h2>Rehearsals</h2>
+    <div class="row">Sandbox server <select id="sbox"><option value="">off</option>${state.servers.filter(x=>!["velocity","waterfall","bungeecord"].includes(x.project)).map(x=>`<option value="${x.id}" ${s.sandbox_server===x.id?"selected":""}>${esc(x.name)}</option>`).join("")}</select>
+      <span class="mut small">Craftsmith overwrites it with a copy of the server being rehearsed. Use one made for this.</span></div>
+    <div class="row" style="margin-top:6px">Leave out of the copy <input type="text" id="sskip" value="${esc(s.sandbox_skip)}" style="flex:1"></div>
+    <div class="mut small" style="margin-top:4px">Plugin names, comma-separated: ones that reach the outside world (Discord bots, vote listeners, web maps). Plugins that need them are left out too.
+      LuckPerms is switched to a local database in the copy. Other plugins whose settings point at an external database stop a rehearsal unless you allow it.</div>
+  </div>
+  <div class="card"><h2>After a start</h2>
+    <div class="row">Read the log again <input type="number" id="rchk" min="0" max="1440" value="${s.recheck_minutes}" style="width:80px"> minutes after a start <span class="mut small">(0 = off) for errors that only show once the server's been running</span></div>
+    <div style="margin-top:6px"><label><input type="checkbox" id="pinurl" ${s.pin_update_url?"checked":""}> Point Crafty's Update button at each new build Craftsmith installs</label>
+      <span class="mut small">(needs the Config permission on Craftsmith's Crafty role)</span></div>
+  </div>
   <div class="card"><h2>Notifications</h2>
     <label><input type="checkbox" id="notify" ${s.notify_jobs?"checked":""} ${r.discord?"":"disabled"}> Post each job's result to Discord (changes made, failures, new log errors)</label>
     ${r.discord?"":`<div class="warn small" style="margin-top:4px">DISCORD_WEBHOOK_URL isn't set, so nothing is posted. Add it to Craftsmith's environment and restart it.</div>`}
@@ -896,7 +955,9 @@ async function saveSettings(){
     await api("/api/settings", {backup_mode:bm?bm.value:"own", backup_name:$("#bname").value, backup_keep:+$("#bkeep").value,
       warn_seconds:+$("#wsec").value, warn_message:$("#wmsg").value, warn_proxy_command:$("#wproxy").value,
       notify_jobs:$("#notify").checked, keep_rollbacks:+$("#krb").value, config_snapshot_mb:+$("#cmb").value,
-      download_cache_hours:+$("#dlh").value});
+      download_cache_hours:+$("#dlh").value, sandbox_server:$("#sbox").value, sandbox_skip:$("#sskip").value,
+      recheck_minutes:+$("#rchk").value, pin_update_url:$("#pinurl").checked});
+    state.cfg = (await api("/api/settings")).settings;
   }catch(e){ return alert(e.message); }
   $("#saved").textContent = "Saved"; setTimeout(()=>{ if($("#saved")) $("#saved").textContent=""; }, 3000);
 }
@@ -1075,6 +1136,12 @@ async function showJob(id){
     ${active(j)?bar(j)+`<div class="mut small" style="margin-bottom:8px">Estimated from the last backup's size and the last start's time.</div>`:""}
     <pre class="log">${esc(j.log||"…")}</pre>
     ${r.error?`<div class="bad">${esc(r.error)}</div>`:""}
+    ${r.rehearsal?`<h3>Rehearsal on ${esc(r.rehearsal.sandbox)}</h3><ul class="msgs small">
+      ${r.started===false?`<li class="bad">The copy didn't start with this change.</li>`:r.started?`<li class="ok">The copy started with this change.</li>`:""}
+      ${(r.rehearsal.left_out||[]).length?`<li class="mut">Left out of the copy: ${esc(r.rehearsal.left_out.join(", "))}</li>`:""}
+      ${(r.noise||[]).length?`<li class="mut">${r.noise.length} port error(s) not counted (the copy shares ports with the real server): ${esc(r.noise.map(i=>i.subject).join("; ").slice(0,200))}</li>`:""}
+      ${(r.rehearsal.external_db||[]).length?`<li class="warn">Connected to the real database: ${esc(r.rehearsal.external_db.join(", "))}</li>`:""}</ul>`:""}
+    ${r.recheck?`<div class="${(r.recheck.new_issues||[]).length?"bad":"ok"} small" style="margin:6px 0">Second log check (${new Date(r.recheck.time*1000).toLocaleTimeString()}): ${(r.recheck.new_issues||[]).length?r.recheck.new_issues.length+" new error(s) since the start":"no new errors"}</div>`:""}
     ${iss.length?`<h3>Errors in the log after start</h3><ul class="msgs">${iss.map(i=>{const isNew=(r.new_issues||[]).some(x=>x.line===i.line);return `<li class="${isNew?"bad":"mut"}"><b>${esc(i.subject||i.kind)}</b> ${esc(i.cause||"")} ${isNew?"<span class='pill bad'>new</span>":"<span class='small'>(was there before)</span>"}</li>`}).join("")}</ul>`:""}`;
   if(!$("#dlg").open) $("#dlg").showModal();
   const pre = $("#dlgBody pre"); pre.scrollTop = pre.scrollHeight;
@@ -1094,7 +1161,10 @@ async function readiness(){
       const b=(s.hard_blockers||[]).concat(s.blockers||[]);
       return `<div style="margin:6px 0"><b>${esc(s.name)}</b> <span class="mut">${esc(s.mc||"")}</span> ${s.error?`<span class="bad">${esc(s.error)}</span>`:
         b.length?`<span class="pill bad">${b.length} blocker${b.length>1?"s":""}</span>${msgs(b,"bad")}`:`<span class="pill ok">ready</span>`}
-        ${s.warnings&&s.warnings.length?`<span class="pill warn">${s.warnings.length} to check</span>`:""}</div>`;}).join("");
+        ${s.warnings&&s.warnings.length?`<span class="pill warn">${s.warnings.length} to check</span>`:""}</div>`;}).join("")
+      + (r.proxies||[]).map(x=>`<div style="margin:6px 0"><b>${esc(x.name)}</b> <span class="mut">proxy</span>
+        ${x.blockers.length?`<span class="pill bad">${x.blockers.length} blocker${x.blockers.length>1?"s":""}</span>`:`<span class="pill ok">ready</span>`}
+        <ul class="msgs small">${x.checks.map(c=>`<li class="${c.ok===false?"bad":c.ok?"ok":"warn"}">${esc(c.what)}${c.ok?` knows ${esc(t)}`:c.note?": "+esc(c.note):""}</li>`).join("")}</ul></div>`).join("");
   }catch(e){ $("#ready").innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
 }
 (async()=>{
@@ -1102,6 +1172,7 @@ async function readiness(){
   const s = await loadStatus();
   if(!s.crafty || s.crafty_ok===false) return;
   await loadServers();
+  try{ state.cfg = (await api("/api/settings")).settings; }catch(e){ state.cfg = {}; }
   api("/api/mc-versions").then(r=>{ $("#readyTarget").innerHTML = r.paper.slice(0,12).map(v=>`<option>${esc(v)}</option>`).join(""); }).catch(()=>{});
   if(state.servers.length) select(state.servers[0].id);
 })();

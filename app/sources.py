@@ -464,3 +464,26 @@ def versions(source, ref, kind, mc, current_id=None, n=5):
         return fn(ref, kind, mc, current_id, n)
     c = latest(source, ref, kind, mc, current_id)
     return [dict(c, key=c["version"], mc_ok=None)] if c else []
+
+
+# ---------------------------------------------------------------- PlaceholderAPI eCloud (expansions)
+
+ECLOUD = "https://ecloud.placeholderapi.com/api/v3/?platform=bukkit"
+
+
+def ecloud_catalog():
+    """{lower-case name: {"name", "version", "url", "plugin_page", "updated" (epoch s), "notes", "author"}}
+    for every expansion on PlaceholderAPI's eCloud (the list PlaceholderAPI itself downloads from)."""
+    d = net.get_json(ECLOUD, TTL) or {}
+    out = {}
+    for name, e in (d.items() if isinstance(d, dict) else []):
+        vs = sorted(e.get("versions") or [], key=lambda v: v.get("created_at") or 0, reverse=True)
+        latest = next((v for v in vs if v.get("version") == e.get("latest_version")), vs[0] if vs else None)
+        if not latest or not latest.get("url"):
+            continue
+        out[name.lower()] = {"name": name, "version": latest["version"], "url": latest["url"],
+                             "filename": latest["url"].rsplit("/", 1)[-1], "plugin_page": e.get("dependency_url") or "",
+                             "updated": (latest.get("created_at") or e.get("last_update") or 0) / 1000,
+                             "notes": latest.get("release_notes") or "", "author": e.get("author") or "",
+                             "verified": bool(latest.get("verified"))}
+    return out

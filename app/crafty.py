@@ -61,6 +61,17 @@ def command(sid, text):
     return _call("POST", f"/servers/{sid}/stdin", text)
 
 
+def set_update_url(sid, url):
+    """Point Crafty's Update button for a server at a URL (needs the Config permission)."""
+    try:
+        return _call("PATCH", f"/servers/{sid}", {"executable_update_url": url})
+    except CraftyError as e:
+        if "403" in str(e) or "NOT_AUTHORIZED" in str(e):
+            raise CraftyError("Craftsmith's Crafty account needs the Config permission on this server "
+                              "(Crafty → Roles → the Craftsmith role) to change the Update button") from None
+        raise
+
+
 def action(sid, name, action_id=None):
     path = f"/servers/{sid}/action/{name}" + (f"/{action_id}" if action_id else "")
     return _call("POST", path)

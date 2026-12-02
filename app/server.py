@@ -413,18 +413,30 @@ class H(BaseHTTPRequestHandler):
             target = a.get("target")
             if not target:
                 raise ValueError("target is required")
-            rows = []
+            rows, proxies = [], []
             for s in planner.list_servers():
                 try:
-                    p = cached_plan(s["server_id"], target)
-                    if (p.get("jar") or {}).get("project") in sources.PROXIES:
+                    p = cached_plan(s["server_id"], None)
+                    if p.get("kind") not in sources.PROXIES:
+                        p = cached_plan(s["server_id"], target)
+                    else:
+                        checks = planner.proxy_checks(p, target)
+                        by_name = {x["name"]: x for x in p.get("plugins") or []}
+                        for c in checks:
+                            x = by_name.get(c.get("plugin"))
+                            if c["ok"] is False and x and x.get("status") == "update":
+                                c["note"] += f" (an update to {x['candidate']['version']} is available)"
+                        if checks[0]["ok"] is False and p.get("server_update"):
+                            checks[0]["note"] += f" (build {p['server_update']['build']} is available)"
+                        proxies.append({"id": p["id"], "name": p["name"], "checks": checks,
+                                        "blockers": [f"{c['what']}: {c['note']}" for c in checks if c["ok"] is False]})
                         continue
                     rows.append({"id": p["id"], "name": p["name"], "mc": (p.get("jar") or {}).get("mc"),
                                  "blockers": p.get("blockers", []), "hard_blockers": p.get("hard_blockers", []),
                                  "warnings": p.get("warnings", []), "updates": (p.get("counts") or {}).get("update", 0)})
                 except Exception as e:
                     rows.append({"id": s["server_id"], "name": s.get("server_name"), "error": str(e)})
-            return self._send(200, {"target": target, "servers": rows})
+            return self._send(200, {"target": target, "servers": rows, "proxies": proxies})
         if method == "GET" and path == "/api/mc-versions":
             return self._send(200, {"paper": sources.fill_versions("paper")[:30]})
         if method == "POST" and path == "/api/links":
@@ -563,6 +575,27 @@ class H(BaseHTTPRequestHandler):
             raise KeyError(path)
         b = self._body()
         server = get_server(sid)
+        if sub == "rehearse":
+            pins = b.get("pins") or {}
+            if not isinstance(pins, dict):
+                raise ValueError("pins must map plugin file -> version key")
+            jid = jobs.submit(server, "rehearse", {"target": b.get("target"), "server_build": bool(b.get("server_build")),
+                                                   "plugins": list(b.get("plugins") or []), "replace": list(b.get("replace") or []),
+                                                   "pins": pins, "installs": list(b.get("installs") or []),
+                                                   "removes": list(b.get("removes") or []),
+                                                   "expansions": list(b.get("expansions") or []),
+                                                   "expansion_removes": list(b.get("expansion_removes") or []),
+                                                   "force": bool(b.get("force")),
+                                                   "allow_external_db": bool(b.get("allow_external_db"))})
+            return self._send(200, {"job": jid})
+        if sub == "pin-update":
+            p = cached_plan(sid, None, refresh=True)
+            url = p.get("build_url")
+            if not url:
+                raise ValueError("Craftsmith doesn't know the download address of the installed build")
+            crafty.set_update_url(sid, url)
+            forget(sid)
+            return self._send(200, {"ok": True, "url": url})
         if sub == "apply":
             pins = b.get("pins") or {}
             if not isinstance(pins, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in pins.items()):
@@ -571,6 +604,8 @@ class H(BaseHTTPRequestHandler):
             jid = jobs.submit(server, "apply", {"target": b.get("target"), "server_build": bool(b.get("server_build")),
                                                 "plugins": list(b.get("plugins") or []), "replace": list(b.get("replace") or []),
                                                 "pins": pins,
+                                                "expansions": list(b.get("expansions") or []),
+                                                "expansion_removes": list(b.get("expansion_removes") or []),
                                                 "force": bool(b.get("force")),
                                                 "backup": b.get("backup", True) is not False,
                                                 "start_after": b.get("start_after", "auto")})

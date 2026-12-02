@@ -247,3 +247,125 @@ def log_health(server_dir, since=None, lines=None):
     for i in res["issues"]:
         i["key"] = issue_key(i)
     return res
+
+
+# ---------------------------------------------------------------- PlaceholderAPI add-ons ("expansions")
+
+PAPI_DIR = os.path.join("plugins", "PlaceholderAPI", "expansions")
+PAPI_REGISTERED = re.compile(r"registered (?:external )?expansion: (\S+) \[([^\]]+)\]", re.I)
+PAPI_FAILED = re.compile(r"Failed to load expansion class (\S+)", re.I)
+
+
+def expansion_name(fname):
+    """'Expansion-LuckPerms_GVIuEby.jar' -> 'luckperms'; 'ChunkyPlaceholderExpansion-1.0.1.jar' -> 'chunky';
+    'WorldGuard-Expansion-1.4.2.jar' -> 'worldguard'. A best guess at the eCloud name, lower case."""
+    n = re.sub(r"\.jar$", "", fname, flags=re.I)
+    n = re.sub(r"^(PAPI-)?Expansion-", "", n, flags=re.I)
+    n = re.sub(r"[-_]v?\d[\w.+-]*$", "", n)              # version suffix
+    n = re.sub(r"_[A-Za-z0-9]{5,8}$", "", n)               # eCloud's random suffix (Expansion-Player_QKZu05Z)
+    n = re.sub(r"[-_]?(PlaceholderExpansion|Expansion|Placeholders?)$", "", n, flags=re.I)
+    return n.lower()
+
+
+def papi_expansions(server_dir):
+    """PlaceholderAPI add-ons in plugins/PlaceholderAPI/expansions, with what the last start said about
+    each: [{"file", "name", "version" (as registered, or None), "loaded": True/False/None, "error"}]."""
+    d = os.path.join(server_dir, PAPI_DIR)
+    if not os.path.isdir(d):
+        return []
+    registered, failed = {}, {}
+    try:
+        with open(os.path.join(server_dir, "logs", "latest.log"), encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()[-20000:]
+    except OSError:
+        lines = []
+    for i, line in enumerate(lines):
+        m = PAPI_REGISTERED.search(line)
+        if m:
+            registered[m.group(1).lower()] = m.group(2)
+            continue
+        m = PAPI_FAILED.search(line)
+        if m:
+            cause = next((l.strip()[10:].strip() for l in lines[i + 1:i + 40] if l.lstrip().startswith("Caused by:")), "")
+            failed[m.group(1).split(".")[-1]] = cause or line.strip()
+    out = []
+    for fn in sorted(os.listdir(d), key=str.lower):
+        p = os.path.join(d, fn)
+        if not fn.lower().endswith(".jar") or not os.path.isfile(p):
+            continue
+        name = expansion_name(fn)
+        try:
+            with zipfile.ZipFile(p) as z:
+                classes = {os.path.basename(n)[:-6] for n in z.namelist() if n.endswith(".class")}
+        except (zipfile.BadZipFile, OSError):
+            classes = set()
+        e = {"file": fn, "name": name, "version": registered.get(name), "loaded": None, "error": None,
+             "hashes": hashes(p)}
+        bad = next((c for c in classes if c in failed), None)
+        if bad:
+            e["loaded"], e["error"] = False, failed[bad]
+        elif e["version"]:
+            e["loaded"] = True
+        out.append(e)
+    return out
+
+
+# ---------------------------------------------------------------- does a jar know a Minecraft version?
+
+def _class_strings(data):
+    """UTF-8 strings in a class file's constant pool."""
+    out = set()
+    if data[:4] != b"\xca\xfe\xba\xbe":
+        return out
+    count = int.from_bytes(data[8:10], "big")
+    i, k = 10, 1
+    try:
+        while k < count:
+            tag = data[i]
+            if tag == 1:
+                ln = int.from_bytes(data[i + 1:i + 3], "big")
+                out.add(data[i + 3:i + 3 + ln].decode("utf-8", "replace"))
+                i += 3 + ln
+            elif tag in (7, 8, 16, 19, 20):
+                i += 3
+            elif tag == 15:
+                i += 4
+            elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+                i += 5
+            elif tag in (5, 6):
+                i += 9
+                k += 1  # long/double take two slots
+            else:
+                break
+            k += 1
+    except IndexError:
+        pass
+    return out
+
+
+def jar_knows_version(path, version, name_hint=r"Protocol|Version|Codec"):
+    """True if a class whose name matches name_hint has the exact string `version` (e.g. "26.3") in its
+    constant pool: how Velocity, ViaVersion and Geyser list the Minecraft versions they speak.
+    None when the jar can't be read."""
+    rx = re.compile(name_hint)
+    want = {version, version + ".0"} if version.count(".") == 1 else {version}
+    vt = tuple(int(x) for x in version.split(".") if x.isdigit())
+    rng = re.compile(r"^(\d+(?:\.\d+)+)-(\d+(?:\.\d+)+)$")  # ViaVersion writes "26.1-26.1.2"
+
+    def knows(strings):
+        if strings & want:
+            return True
+        for s in strings:
+            m = rng.match(s)
+            if m and tuple(map(int, m.group(1).split("."))) <= vt <= tuple(map(int, m.group(2).split("."))):
+                return True
+        return False
+    try:
+        with zipfile.ZipFile(path) as z:
+            for n in z.namelist():
+                if n.endswith(".class") and rx.search(os.path.basename(n)):
+                    if knows(_class_strings(z.read(n))):
+                        return True
+    except (zipfile.BadZipFile, OSError):
+        return None
+    return False

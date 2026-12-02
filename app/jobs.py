@@ -1,7 +1,7 @@
 """Background jobs: apply updates, roll back, and server power actions. One job at a time."""
 import json, os, queue, re, shutil, threading, time, zipfile
 
-import config, crafty, dlcache, inventory, net, planner, settings, sources, store
+import config, crafty, dlcache, inventory, net, planner, rehearse, settings, sources, store
 
 _q = queue.Queue()
 on_finished = None  # set by server.py: called with the server id after every job, in its own thread
@@ -30,12 +30,15 @@ def worker():
         log = lambda m: store.job_log(jid, m)
         try:
             fn = {"apply": _apply, "batch": _apply, "install": _install, "remove": _remove, "rollback": _rollback,
+                  "rehearse": lambda j, sv, r, lg: rehearse.run(j, sv, r, lg, _apply, Progress, _stop),
                   "restore_backup": _restore_backup,
                   "start": _power, "stop": _power, "restart": _power, "backup": _backup}[kind]
             result = fn(jid, server, req, log) or {}
             status = result.pop("_status", "done")
             store.job_progress(jid, 100, "Finished")
             store.job_set(jid, status=status, finished=time.time(), result=result)
+            if result.get("started") and kind != "rehearse":
+                schedule_recheck(jid, server)
         except Exception as e:
             log(f"FAILED: {e}")
             store.job_progress(jid, 100, "Failed")
@@ -47,6 +50,55 @@ def worker():
         if on_finished:
             threading.Thread(target=on_finished, args=(server["server_id"],), daemon=True).start()
         _q.task_done()
+
+
+def _log_marker(sdir):
+    """Identity of the current latest.log (its first line): changes when the server starts again."""
+    try:
+        with open(os.path.join(sdir, "logs", "latest.log"), encoding="utf-8", errors="replace") as f:
+            return f.readline().strip()
+    except OSError:
+        return None
+
+
+def schedule_recheck(jid, server):
+    """Read the log again some minutes after a start, for errors that only show up once the server
+    has been running a while (players joining, scheduled tasks)."""
+    mins = settings.get().get("recheck_minutes") or 0
+    if mins <= 0:
+        return
+    sdir = planner.server_dir(server)
+    marker = _log_marker(sdir)
+    t = threading.Timer(mins * 60, recheck, (jid, server, marker))
+    t.daemon = True
+    t.start()
+
+
+def recheck(jid, server, marker):
+    j = store.job(jid)
+    if not j:
+        return
+    sdir = planner.server_dir(server)
+    r = j.get("result") or {}
+    if _log_marker(sdir) != marker:
+        store.job_log(jid, "Second log check skipped: the server has started again since")
+        return
+    seen = {i.get("key") for i in r.get("issues") or []}
+    later = [i for i in inventory.log_health(sdir)["issues"] if i["key"] not in seen]
+    r["recheck"] = {"time": time.time(), "new_issues": later}
+    if later:
+        store.job_log(jid, f"Second log check: {len(later)} new error(s) since the start")
+        for i in later:
+            store.job_log(jid, f"  log: {i['kind']} {i['subject']}" + (f" — {i['cause']}" if i.get("cause") else ""))
+        r["new_issues"] = (r.get("new_issues") or []) + later
+        store.job_set(jid, result=r, status="done_with_errors" if j["status"] == "done" else j["status"])
+        try:
+            _notify(jid)
+        except Exception as e:
+            print(f"discord notify failed: {e}", flush=True)
+    else:
+        store.job_log(jid, "Second log check: no new errors since the start")
+        store.job_set(jid, result=r)
 
 
 def recover():
@@ -127,9 +179,11 @@ def start_worker():
 class Progress:
     """Estimated percent complete across weighted phases, e.g. [("backup", "Backing up", 35), ...]."""
 
-    def __init__(self, jid, phases):
+    def __init__(self, jid, phases, base=0.0, span=100.0):
+        """base/span: report into a slice of the bar (a rehearsal runs an apply inside its own job)."""
         self.jid, self.phases = jid, [p for p in phases if p[2] > 0]
         self.total = sum(p[2] for p in self.phases) or 1
+        self.base, self.span = float(base), float(span)
         self._last = (-1.0, None, 0.0)
 
     def set(self, key, frac=0.0):
@@ -142,7 +196,7 @@ class Progress:
             done += w
         else:
             return
-        pct = 100.0 * done / self.total
+        pct = self.base + self.span * done / self.total
         last_pct, last_label, last_t = self._last
         if label != last_label or pct - last_pct >= 0.5 or time.time() - last_t > 5:
             store.job_progress(self.jid, pct, label)
@@ -152,7 +206,7 @@ class Progress:
         store.job_progress(self.jid, max(0.0, self._last[0]), text)
 
     def finish(self, label="Finished"):
-        store.job_progress(self.jid, 100, label)
+        store.job_progress(self.jid, self.base + self.span, label)
 
 
 def _expected_start(sdir):
@@ -456,6 +510,24 @@ def _apply(jid, server, req, log):
     if p["mc_change"] and not srv:
         raise RuntimeError("changing the Minecraft version needs the server jar update selected")
 
+    # PlaceholderAPI add-ons (expansions): updates from eCloud, and removals
+    exp_by_file = {e["file"]: e for e in p.get("expansions") or []}
+    exp_rm = list(dict.fromkeys(req.get("expansion_removes") or []))
+    exp_up = [f for f in dict.fromkeys(req.get("expansions") or []) if f not in exp_rm]
+    missing = [f for f in exp_up + exp_rm if f not in exp_by_file]
+    if missing:
+        raise RuntimeError("PlaceholderAPI add-on not installed any more: " + ", ".join(missing))
+    exp_items = []  # (expansion, eCloud entry, file name to install as)
+    for f in exp_up:
+        e = exp_by_file[f]
+        c = e.get("latest")
+        if not c:
+            raise RuntimeError(f"{f}: eCloud has no download for it")
+        new = os.path.basename(c["filename"])
+        if not new.lower().endswith(".jar"):
+            new = f
+        exp_items.append((e, c, new))
+
     # new add-ons: resolve the exact versions now, plus the plugins they need (with_deps)
     kind, proxy = p["kind"], p["kind"] in sources.PROXIES
     stay = [x for x in p["plugins"] if x["file"] not in rm]
@@ -486,7 +558,7 @@ def _apply(jid, server, req, log):
         if len(adds) > 25:
             raise RuntimeError("more than 25 add-ons with their dependencies; install them in smaller batches")
 
-    if not items and not srv and not adds and not rm:
+    if not items and not srv and not adds and not rm and not exp_items and not exp_rm:
         return {"message": "nothing to do", "_status": "done"}
 
     # what stays installed, to check dependencies both ways
@@ -499,13 +571,13 @@ def _apply(jid, server, req, log):
 
     running_now = crafty.is_running(sid)
     start_after = req.get("start_after", "auto")
-    need_stop = bool(items or srv) or (bool(req.get("restart")) and bool(running_now))
+    need_stop = bool(items or srv) or (bool(req.get("restart")) and (bool(running_now) or start_after is True))
     will_start = need_stop and (start_after is True or (start_after == "auto" and running_now))
-    prog = Progress(jid, [("download", "Downloading", 10 if (items or srv or adds) else 0),
+    prog = Progress(jid, [("download", "Downloading", 10 if (items or srv or adds or exp_items) else 0),
                           ("backup", "Backing up", 35 if req.get("backup", True) else 0),
                           ("stop", "Stopping", 10 if need_stop and running_now else 0), ("swap", "Swapping files", 5),
-                          ("start", "Starting", 40 if will_start else 0)])
-    n_dl = len(items) + len(adds) + (1 if srv else 0)
+                          ("start", "Starting", 40 if will_start else 0)], *(req.get("_progress") or (0, 100)))
+    n_dl = len(items) + len(adds) + len(exp_items) + (1 if srv else 0)
     done_dl = 0
 
     # 1. download everything first, verify
@@ -567,6 +639,19 @@ def _apply(jid, server, req, log):
                 if n:
                     new_names[n.lower()] = fname
             done_dl += 1
+        for e, c, _ in exp_items:
+            prog.set("download", done_dl / n_dl)
+            dest = os.path.join(stage, "e_" + e["file"])
+            hit = dlcache.fetch(c["url"], dest, {}, c["version"])
+            log(f"{'Reused' if hit else 'Downloaded'} PlaceholderAPI add-on {c['name']} {c['version']}"
+                + (" from the download cache" if hit else ""))
+            try:
+                with zipfile.ZipFile(dest) as z:
+                    if not any(n.endswith(".class") for n in z.namelist()):
+                        raise RuntimeError(f"{c['name']}: the eCloud download has no classes in it")
+            except zipfile.BadZipFile:
+                raise RuntimeError(f"{c['name']}: the eCloud download isn't a jar") from None
+            done_dl += 1
         adds = [a for a in adds if a[3] != ""]
         for spec, c, d, fname, _ in adds:
             need = [x for x in d.get("depend") or [] if x.lower() not in have and x.lower() not in new_names]
@@ -612,6 +697,12 @@ def _apply(jid, server, req, log):
                                       "from": f"{p['jar'].get('project')} {p['jar'].get('version')} build {p['jar'].get('build')}",
                                       "to": f"{srv['project']} {srv['version']} build {srv['build']}"}
             log(f"Server jar: {manifest['server_jar']['from']} -> {manifest['server_jar']['to']}")
+            if settings.get().get("pin_update_url") and not req.get("_progress"):
+                try:
+                    crafty.set_update_url(sid, srv["url"])
+                    log("Pointed Crafty's Update button at this exact build")
+                except Exception as e:
+                    log(f"Couldn't point Crafty's Update button at the new build: {e}")
         _snapshot_configs(sdir, [x for x, _, _ in items], rb, manifest, log)
         for x, c, new_name in items:
             path = os.path.join(sdir, "plugins", x["file"])
@@ -652,6 +743,37 @@ def _apply(jid, server, req, log):
             # keep updating it from where it came from (built-in sources already know their plugins)
             if d["name"].lower() not in sources.KNOWN and d["name"].lower() not in store.links():
                 store.set_link(d["name"], spec["source"], spec["ref"])
+        if exp_items or exp_rm:
+            ed = _exp_dir(sdir)
+            manifest["expansions"], manifest["expansions_removed"] = [], []
+            os.makedirs(os.path.join(rb, "expansions"), exist_ok=True)
+            for e, c, new in exp_items:
+                old_path, new_path = os.path.join(ed, e["file"]), os.path.join(ed, new)
+                shutil.copy2(old_path, os.path.join(rb, "expansions", e["file"]))
+                tmp = new_path + ".craftsmith-new"
+                shutil.copyfile(os.path.join(stage, "e_" + e["file"]), tmp)
+                _chown_like(tmp, old_path)
+                os.replace(tmp, new_path)
+                if new != e["file"]:
+                    os.remove(old_path)
+                manifest["expansions"].append({"file": e["file"], "new_file": new, "name": c["name"],
+                                               "from": e.get("version") or "?", "to": c["version"]})
+                log(f"PlaceholderAPI add-on {c['name']}: {e.get('version') or '?'} -> {c['version']}"
+                    + (f" ({e['file']} -> {new})" if new != e["file"] else ""))
+            if exp_rm:
+                park = _exp_dir(sdir, disabled=True)
+                if not os.path.isdir(park):
+                    os.makedirs(park)
+                    try:  # same owner as expansions/ (not _chown_like: that sets a file's mode)
+                        st = os.stat(ed)
+                        os.chown(park, st.st_uid, st.st_gid)
+                    except OSError:
+                        pass
+                for f in exp_rm:
+                    shutil.copy2(os.path.join(ed, f), os.path.join(rb, "expansions", f))
+                    shutil.move(os.path.join(ed, f), os.path.join(park, f))
+                    manifest["expansions_removed"].append({"file": f, "name": exp_by_file[f]["name"]})
+                    log(f"Removed PlaceholderAPI add-on {f} (kept in plugins/PlaceholderAPI/expansions-disabled)")
         _write_json(os.path.join(rb, "manifest.json"), manifest)
         _prune_rollbacks(sid)
     finally:
@@ -666,10 +788,21 @@ def _apply(jid, server, req, log):
         log("Server was stopped before; leaving it stopped")
         res = {"_status": "done"}
     else:
-        log("Changes load at the next restart" if running_now else "The server is stopped; changes load when it starts")
         res = {"_status": "done"}
+        if running_now and (exp_items or exp_rm) and not (adds or rm):
+            try:
+                crafty.command(sid, "papi reload")
+                log("Ran /papi reload, so the PlaceholderAPI add-on changes are live now")
+            except Exception as e:
+                log(f"Couldn't run /papi reload ({e}); the add-on changes load at the next restart")
+        else:
+            log("Changes load at the next restart" if running_now else "The server is stopped; changes load when it starts")
     res["manifest"] = manifest
     return res
+
+
+def _exp_dir(sdir, disabled=False):
+    return os.path.join(sdir, "plugins", "PlaceholderAPI", "expansions-disabled" if disabled else "expansions")
 
 
 def _pick_version(opts, key):
@@ -794,6 +927,26 @@ def _rollback(jid, server, req, log):
         _chown_like(path + ".craftsmith-new", path if os.path.exists(path) else os.path.join(sdir, "plugins"))
         os.replace(path + ".craftsmith-new", path)
         log(f"{x['name']} back to {x['from']}")
+    ed = _exp_dir(sdir)
+    for x in m.get("expansions") or []:
+        new = os.path.join(ed, x.get("new_file") or x["file"])
+        if x.get("new_file") and x["new_file"] != x["file"] and os.path.exists(new):
+            os.remove(new)
+        dest = os.path.join(ed, x["file"])
+        shutil.copy2(os.path.join(rb, "expansions", x["file"]), dest + ".craftsmith-new")
+        _chown_like(dest + ".craftsmith-new", ed)
+        os.replace(dest + ".craftsmith-new", dest)
+        log(f"PlaceholderAPI add-on {x['name']} back to {x['from']}")
+    for x in m.get("expansions_removed") or []:
+        dest = os.path.join(ed, x["file"])
+        if not os.path.exists(dest):
+            shutil.copy2(os.path.join(rb, "expansions", x["file"]), dest + ".craftsmith-new")
+            _chown_like(dest + ".craftsmith-new", ed)
+            os.replace(dest + ".craftsmith-new", dest)
+        parked = os.path.join(_exp_dir(sdir, disabled=True), x["file"])
+        if os.path.exists(parked):
+            os.remove(parked)
+        log(f"Put back PlaceholderAPI add-on {x['file']}")
     with open(os.path.join(rb, "UNDONE"), "w") as f:
         f.write(str(time.time()))
     if was_running or req.get("start_after"):

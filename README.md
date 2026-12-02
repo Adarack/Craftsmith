@@ -92,6 +92,30 @@ don't support yet. The world gets upgraded on the first start and can't be downg
   A save is refused if the file changed on disk since it was opened (plugins rewrite their configs),
   invalid JSON or tab-indented YAML needs "save anyway", ownership and permissions are kept, and the
   last 20 versions of each file are kept to restore. Paths can't leave the server's folder.
+- **Rehearses a change on a copy.** Pick a sandbox server in Settings, which is a Crafty server Craftsmith
+  may overwrite. *Rehearse* then copies the real server (world, plugins, settings) into it while the real
+  one keeps running, runs the selected change on the copy, starts it and reads its log.
+  - The copy listens on the sandbox's port, with RCON off.
+  - LuckPerms in the copy uses a local H2 database, so a LuckPerms update can't migrate the shared database.
+  - Plugins that reach the outside world (Discord bots, vote listeners, web maps, and plugins that need
+    them) are left out. The list is in Settings.
+  - Other plugins whose settings point at an external database stop the rehearsal unless you allow it.
+  - "Port already in use" errors from the copy sharing ports with the real server aren't counted.
+- **Manages PlaceholderAPI add-ons.** The add-ons in `plugins/PlaceholderAPI/expansions` are listed with the
+  version PlaceholderAPI loaded and eCloud's newest, plus any that failed to load and why. They can be
+  updated or removed with *Apply selected*. On their own they don't restart the server: Craftsmith runs
+  `/papi reload`. When a plugin an add-on hooks into is being updated, Craftsmith warns you.
+- **Checks the proxy too.** *Upgrade readiness* also checks that Velocity's and ViaVersion's version tables
+  on the proxy include the target Minecraft version (read from inside their jars), and says whether
+  Geyser's Java version is behind.
+- **Shows version differences.** On the Add-ons tab with several servers ticked, a plugin whose version
+  differs between servers is marked, the older copies are highlighted, and *only those* filters to them.
+- **Pins Crafty's Update button.** *Pin it to this build* points Crafty's update link for a server at the
+  exact build installed, and Settings can do that after every server-jar update. Then Crafty's own
+  Update button can't jump Minecraft versions. This needs the Config permission on Craftsmith's Crafty role.
+- **Reads the log again later.** Some minutes after a start (10 by default), Craftsmith reads the log again
+  for errors that only show once the server has been running. A job with new ones is marked "done with
+  errors" and reported to Discord.
 - **Holds, disables and controls servers.** You can hold a plugin at its current version, disable a
   plugin by moving it out of `plugins/` so it can be re-enabled later, and start, stop, restart or back
   up the server through Crafty.
@@ -104,7 +128,8 @@ It never changes anything on its own. Every change is a job you click.
 1. **Make a Crafty account for Craftsmith.** Don't use a superuser. Crafty's *superMFA* setting blocks
    superuser credentials that didn't log in with MFA.
    - Create a role with every server you want managed. Give it the **Commands** (start, stop,
-     restart) and **Backup** (run, list and restore backups) permissions. Nothing else is needed.
+     restart, console commands) and **Backup** (run, list and restore backups) permissions. Add **Config**
+   if you want Craftsmith to pin Crafty's Update button.
    - Create a user `craftsmith` that has the role but is not a superuser.
    - Log in as that user, open *Account → API Keys*, and create a key with those two permissions
      (not *full access*).

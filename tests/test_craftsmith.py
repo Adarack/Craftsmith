@@ -9,7 +9,7 @@ os.environ["DATA_DIR"] = os.path.join(TMP, "data")
 os.makedirs(os.environ["DATA_DIR"], exist_ok=True)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
 
-import addons, crafty, dlcache, files, housekeeping, jobs, net, planner, server, settings, sources, store  # noqa: E402
+import addons, crafty, dlcache, files, housekeeping, inventory, jobs, net, planner, rehearse, server, settings, sources, store  # noqa: E402
 
 SID = "11111111-2222-3333-4444-555555555555"
 
@@ -539,6 +539,195 @@ class TestUrls(unittest.TestCase):
 
     def test_clip_changelog(self):
         self.assertEqual(sources.clip("<p>Fixed <b>x</b></p><li>a &amp; b</li>"), "Fixed x\na & b")
+
+
+def make_class(strings):
+    """A minimal .class file whose constant pool holds these UTF-8 strings."""
+    cp = b"".join(b"\x01" + len(x.encode()).to_bytes(2, "big") + x.encode() for x in strings)
+    return b"\xca\xfe\xba\xbe\x00\x00\x00\x41" + (len(strings) + 1).to_bytes(2, "big") + cp + b"\x00" * 8
+
+
+class TestJarKnowsVersion(unittest.TestCase):
+    def test_exact_and_ranges(self):
+        path = os.path.join(TMP, "proto.jar")
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("x/ProtocolVersion.class", make_class(["1.21-1.21.1", "26.1-26.1.2", "26.2", "26.3"]))
+            z.writestr("x/Other.class", make_class(["26.4"]))  # not a version table: ignored
+        k = lambda v: inventory.jar_knows_version(path, v)
+        self.assertEqual([k(v) for v in ("1.21.1", "26.1.1", "26.2", "26.3", "26.4", "1.20")],
+                         [True, True, True, True, False, False])
+        self.assertIsNone(inventory.jar_knows_version(os.path.join(TMP, "nope.jar"), "26.3"))
+
+
+class TestExpansions(WithWorld):
+    def setUp(self):
+        super().setUp()
+        w = self.w
+        self.ed = os.path.join(w.sdir, "plugins", "PlaceholderAPI", "expansions")
+        os.makedirs(self.ed)
+        for fn, cls in (("Expansion-player.jar", "PlayerExpansion"), ("Expansion-chunky.jar", "ChunkyPlaceholderExpansion"),
+                        ("Expansion-Mystery.jar", "MysteryExpansion")):
+            with zipfile.ZipFile(os.path.join(self.ed, fn), "w") as z:
+                z.writestr(f"x/{cls}.class", b"\xca\xfe")
+        with open(os.path.join(w.sdir, "logs", "latest.log"), "w") as f:
+            f.write("[12:00:00] [Server thread/INFO]: [PlaceholderAPI] Successfully registered external expansion: player [2.0.8]\n"
+                    "[12:00:00] [Server thread/ERROR]: [PlaceholderAPI] Failed to load expansion class ChunkyPlaceholderExpansion (Is a dependency missing?)\n"
+                    "java.lang.NoClassDefFoundError: org/popcraft/chunky/ChunkyBukkit\n"
+                    "Caused by: java.lang.ClassNotFoundException: org.popcraft.chunky.ChunkyBukkit\n"
+                    "[12:00:05] [Server thread/INFO]: Done (5.0s)! For help, type \"help\"\n")
+        newer = os.path.join(w.remote, "PAPI-Expansion-Player_R5xV754.jar")
+        with zipfile.ZipFile(newer, "w") as z:
+            z.writestr("x/PlayerExpansion.class", b"\xca\xfe\x00")
+        cat = {"player": {"name": "Player", "version": "2.0.9", "url": "file://" + newer, "filename": os.path.basename(newer),
+                          "plugin_page": "", "updated": 0, "notes": "", "author": "", "verified": True},
+               "chunky": {"name": "Chunky", "version": "1.0.1", "url": "file:///nope", "filename": "x.jar",
+                          "plugin_page": "", "updated": 0, "notes": "", "author": "", "verified": True}}
+        self.saved[(sources, "ecloud_catalog")] = sources.ecloud_catalog
+        sources.ecloud_catalog = lambda: cat
+
+    def test_names_and_status(self):
+        self.assertEqual(inventory.expansion_name("PAPI-Expansion-Essentials_EY69iDy.jar"), "essentials")
+        self.assertEqual(inventory.expansion_name("ChunkyPlaceholderExpansion-1.0.1.jar"), "chunky")
+        self.assertEqual(inventory.expansion_name("WorldGuard-Expansion-1.4.2.jar"), "worldguard")
+        p = planner.plan(self.w.server)
+        st = {e["file"]: e["status"] for e in p["expansions"]}
+        self.assertEqual(st, {"Expansion-chunky.jar": "failed", "Expansion-Mystery.jar": "unknown", "Expansion-player.jar": "update"})
+        chunky = next(e for e in p["expansions"] if e["name"] == "chunky")
+        self.assertIn("ChunkyBukkit", chunky["error"])
+
+    def test_update_remove_and_rollback(self):
+        res, logs = self.apply({"expansions": ["Expansion-player.jar"], "expansion_removes": ["Expansion-chunky.jar"]}, 301)
+        self.assertEqual(res["_status"], "done", logs)
+        self.assertEqual(sorted(os.listdir(self.ed)), ["Expansion-Mystery.jar", "PAPI-Expansion-Player_R5xV754.jar"])
+        park = os.path.join(self.w.sdir, "plugins", "PlaceholderAPI", "expansions-disabled")
+        self.assertEqual(os.listdir(park), ["Expansion-chunky.jar"])
+        logs = []
+        jobs._rollback(302, self.w.server, {"job": 301}, logs.append)
+        self.assertEqual(sorted(os.listdir(self.ed)), ["Expansion-Mystery.jar", "Expansion-chunky.jar", "Expansion-player.jar"], logs)
+        self.assertEqual(os.listdir(park), [])
+
+    def test_warns_when_the_hooked_plugin_updates(self):
+        os.rename(os.path.join(self.ed, "Expansion-player.jar"), os.path.join(self.ed, "Expansion-A.jar"))
+        p = planner.plan(self.w.server)
+        self.assertTrue(any("Expansion-A.jar hooks into A" in x for x in p["warnings"]), p["warnings"])
+
+
+class TestRehearsal(WithWorld):
+    def setUp(self):
+        super().setUp()
+        w = self.w
+        self.box = FakeWorld()
+        self.box.server = {"server_id": "99999999-0000-0000-0000-000000000000", "server_name": "Sandbox",
+                           "path": self.box.sdir, "executable": "paper.jar", "type": "minecraft-java", "server_port": 25570}
+        with open(os.path.join(self.box.sdir, "old-world-file"), "w") as f:
+            f.write("gone after the copy")
+        with open(os.path.join(w.sdir, "server.properties"), "w") as f:
+            f.write("server-port=25567\nquery.port=25567\nenable-rcon=true\nlevel-name=world\n")
+        os.makedirs(os.path.join(w.sdir, "world", "region"))
+        with open(os.path.join(w.sdir, "world", "region", "r.0.0.mca"), "wb") as f:
+            f.write(b"\0" * 4096)
+        os.makedirs(os.path.join(w.sdir, "plugins", "LuckPerms"))
+        with open(os.path.join(w.sdir, "plugins", "LuckPerms", "config.yml"), "w") as f:
+            f.write("storage-method: MariaDB\nmessaging-service: redis\n")
+        make_jar(os.path.join(w.sdir, "plugins", "EssentialsDiscord.jar"), "EssentialsDiscord", "2.22.0")
+        make_jar(os.path.join(w.sdir, "plugins", "EssentialsDiscordLink.jar"), "EssentialsDiscordLink", "2.22.0", ["EssentialsDiscord"])
+        with open(os.path.join(w.sdir, "logs", "latest.log"), "w") as f:
+            f.write("[12:00:00] [Server thread/INFO]: Done (5.0s)! For help, type \"help\"\n")
+        servers = {SID: w.server, self.box.server["server_id"]: self.box.server}
+        self.started = []
+
+        def start(sid, log=print):
+            self.started.append(sid)
+            sd = servers[sid]["path"]
+            with open(os.path.join(sd, "logs", "latest.log"), "w") as f:
+                f.write("[12:00:00] [Server thread/ERROR]: [voicechat] Failed to run voice chat at UDP port 24454\n"
+                        "[12:00:01] [Server thread/INFO]: Done (1.0s)! For help, type \"help\"\n")
+        for mod, name, val in ((planner, "server_dir", lambda s: s["path"]), (crafty, "server", lambda sid: servers[sid]),
+                               (crafty, "start", start), (crafty, "command", lambda *a, **k: None),
+                               (jobs, "_watch_start", lambda sdir, t, log, timeout=None, tick=None: inventory.log_health(sdir))):
+            self.saved.setdefault((mod, name), getattr(mod, name))
+            setattr(mod, name, val)
+        settings.update({"sandbox_server": self.box.server["server_id"]})
+
+    def tearDown(self):
+        settings.update({"sandbox_server": ""})
+        super().tearDown()
+
+    def test_copy_isolate_change_and_report(self):
+        w, b = self.w, self.box.sdir
+        logs = []
+        res = rehearse.run(401, w.server, {"plugins": ["A-1.0.jar"]}, logs.append, jobs._apply, jobs.Progress, jobs._stop)
+        self.assertEqual(res["_status"], "done", logs)
+        self.assertEqual(self.started, [self.box.server["server_id"]])  # only the sandbox ever started
+        self.assertFalse(os.path.exists(os.path.join(b, "old-world-file")))
+        self.assertTrue(os.path.isfile(os.path.join(b, "world", "region", "r.0.0.mca")))
+        self.assertTrue(os.path.isfile(os.path.join(b, "paper.jar")))  # the jar takes the sandbox's file name
+        props = open(os.path.join(b, "server.properties")).read()
+        self.assertIn("server-port=25570", props)
+        self.assertIn("enable-rcon=false", props)
+        lp = open(os.path.join(b, "plugins", "LuckPerms", "config.yml")).read()
+        self.assertIn("storage-method: h2", lp)
+        self.assertIn("messaging-service: none", lp)
+        self.assertEqual(res["rehearsal"]["left_out"], ["EssentialsDiscord", "EssentialsDiscordLink"])
+        self.assertIn("A-2.0.jar", os.listdir(os.path.join(b, "plugins")))           # the change ran on the copy
+        self.assertEqual(w.jars(), ["A-1.0.jar", "B.jar", "C.jar", "EssentialsDiscord.jar", "EssentialsDiscordLink.jar"])  # the real one is untouched
+        self.assertEqual(len(res["noise"]), 1)       # the voice-chat port error doesn't count
+        self.assertEqual(res["new_issues"], [])
+
+    def test_refuses_an_external_database_unless_allowed(self):
+        os.makedirs(os.path.join(self.w.sdir, "plugins", "CoreProtect"))
+        with open(os.path.join(self.w.sdir, "plugins", "CoreProtect", "config.yml"), "w") as f:
+            f.write("use-mysql: true\ndatabase-type: mysql\n")
+        with self.assertRaises(RuntimeError) as e:
+            rehearse.run(402, self.w.server, {"plugins": ["A-1.0.jar"]}, lambda m: None, jobs._apply, jobs.Progress, jobs._stop)
+        self.assertIn("CoreProtect", str(e.exception))
+
+    def test_no_sandbox_on_itself(self):
+        settings.update({"sandbox_server": SID})
+        with self.assertRaises(RuntimeError):
+            rehearse.run(403, self.w.server, {}, lambda m: None, jobs._apply, jobs.Progress, jobs._stop)
+
+
+class TestRecheck(WithWorld):
+    def test_flags_errors_that_show_up_later(self):
+        w = self.w
+        path = os.path.join(w.sdir, "logs", "latest.log")
+        with open(path, "w") as f:
+            f.write("[12:00:00] [ServerMain/INFO]: Loading Paper\n[12:00:05] [Server thread/INFO]: Done (5.0s)!\n")
+        jid = store.job_create(SID, "Test", "apply", {})
+        store.job_set(jid, status="done", result={"started": True, "issues": [], "new_issues": []})
+        marker = jobs._log_marker(w.sdir)
+        with open(path, "a") as f:
+            f.write("[12:09:00] [Server thread/ERROR]: [SomePlugin] Task #12 generated an exception\n")
+        jobs.recheck(jid, w.server, marker)
+        j = store.job(jid)
+        self.assertEqual(j["status"], "done_with_errors")
+        self.assertEqual(len(j["result"]["recheck"]["new_issues"]), 1)
+
+    def test_skips_after_another_start(self):
+        w = self.w
+        path = os.path.join(w.sdir, "logs", "latest.log")
+        with open(path, "w") as f:
+            f.write("first start\n")
+        jid = store.job_create(SID, "Test", "apply", {})
+        store.job_set(jid, status="done", result={"started": True, "issues": []})
+        marker = jobs._log_marker(w.sdir)
+        with open(path, "w") as f:
+            f.write("second start\n[12:00:00] [Server thread/ERROR]: something\n")
+        jobs.recheck(jid, w.server, marker)
+        self.assertEqual(store.job(jid)["status"], "done")
+        self.assertIn("skipped", store.job(jid)["log"])
+
+
+class TestNewSettings(unittest.TestCase):
+    def test_validate(self):
+        with self.assertRaises(ValueError):
+            settings.update({"recheck_minutes": -1})
+        with self.assertRaises(ValueError):
+            settings.update({"sandbox_server": "../etc"})
+        s = settings.update({"recheck_minutes": 15, "pin_update_url": True})
+        self.assertEqual((s["recheck_minutes"], s["pin_update_url"]), (15, True))
+        settings.update({"recheck_minutes": 10, "pin_update_url": False})
 
 
 def tearDownModule():

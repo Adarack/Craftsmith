@@ -22,6 +22,12 @@ DEFAULTS = {
     "keep_rollbacks": config.KEEP_ROLLBACKS,
     "config_snapshot_mb": 50,
     "download_cache_hours": 24,  # reuse a downloaded jar for this long (0 = no cache)  # copy a plugin's settings folder into the rollback when it's at most this big
+    # rehearsals: a Crafty server Craftsmith may overwrite with a copy of another (empty = off)
+    "sandbox_server": "",
+    # plugins left out of a rehearsal copy (they'd reach the outside world), plus whatever needs them
+    "sandbox_skip": "DiscordSRV, EssentialsDiscord, EssentialsDiscordLink, Votifier, NuVotifier, Plan, BlueMap, dynmap, squaremap, Pl3xMap",
+    "recheck_minutes": 10,  # read the log again this long after a start (0 = off)
+    "pin_update_url": False,  # point Crafty's Update button at each new build Craftsmith installs
     "schedule": {"enabled": False, "time": "04:00", "when_empty": True, "window_minutes": 120},
 }
 
@@ -44,7 +50,8 @@ def _check(k, v):
     if isinstance(d, int):
         v = int(v)
         lo, hi = {"backup_keep": (1, 100), "warn_seconds": (0, 900), "keep_rollbacks": (1, 100),
-                  "config_snapshot_mb": (0, 2048), "download_cache_hours": (0, 720)}.get(k, (0, 10 ** 6))
+                  "config_snapshot_mb": (0, 2048), "download_cache_hours": (0, 720),
+                  "recheck_minutes": (0, 1440)}.get(k, (0, 10 ** 6))
         if not lo <= v <= hi:
             raise ValueError(f"{k} must be between {lo} and {hi}")
         return v
@@ -55,6 +62,8 @@ def _check(k, v):
     v = str(v)
     if k == "backup_name" and len(v.strip()) < 3:
         raise ValueError("the backup name needs at least 3 characters (Crafty's rule)")
+    if k == "sandbox_server" and v and not re.fullmatch(r"[a-z0-9-]{8,64}", v):
+        raise ValueError("sandbox_server must be a Crafty server id")
     if k == "warn_proxy_command" and v and "{msg}" not in v:
         raise ValueError("the proxy command needs {msg} where the message goes")
     return v.strip() if k != "warn_message" else v

@@ -148,6 +148,84 @@ def mc_options(o):
     return [v for v in vs if sources.mc_tuple(v) >= sources.mc_tuple(cur)]
 
 
+def _plan_expansions(o, proxy):
+    """PlaceholderAPI add-ons: eCloud's newest version for each, and a warning when the plugin an
+    add-on hooks into is about to change (a Chunky update broke Chunky's add-on once)."""
+    o["expansions"] = []
+    if proxy:
+        return
+    exps = inventory.papi_expansions(o["dir"])
+    if not exps:
+        return
+    try:
+        cat = sources.ecloud_catalog()
+    except Exception as e:
+        cat = {}
+        o["warnings"].append(f"Couldn't read PlaceholderAPI's eCloud: {e}")
+    changing = {p["name"].lower(): p for p in o["plugins"]
+                if p.get("status") == "update" or p.get("replacement") and p.get("status") != "held"}
+    for e in exps:
+        c = cat.get(e["name"])
+        e["latest"] = c
+        if e["loaded"] is False:
+            e["status"] = "failed"
+        elif not c:
+            e["status"] = "unknown"  # not on eCloud (or a name Craftsmith couldn't match)
+        elif not e["version"]:
+            e["status"] = "not_loaded"  # PlaceholderAPI didn't list it at the last start
+        elif _norm(e["version"]) == _norm(c["version"]):
+            e["status"] = "current"
+        else:
+            e["status"] = "update"
+        hook = changing.get(e["name"])
+        if hook:
+            to = (hook.get("candidate") or hook.get("replacement") or {}).get("version") or "a new version"
+            e["hooks"] = f"{hook['name']} {hook['version']} → {to}"
+            o["warnings"].append(f"PlaceholderAPI add-on {e['file']} hooks into {hook['name']}. If you update "
+                                 f"{hook['name']}, check the add-on still loads afterwards (Craftsmith's log check will flag it).")
+    o["expansions"] = exps
+
+
+PROXY_TRANSLATORS = ("viaversion",)  # translate other client versions; must know the target too
+
+
+def proxy_checks(o, target):
+    """Can this proxy carry players to backends on Minecraft `target`? Reads the version lists inside
+    the jars (Velocity's protocol table, ViaVersion's ProtocolVersion, Geyser's codec)."""
+    out = []
+    j = o.get("jar") or {}
+    jar = os.path.join(o["dir"], o.get("executable") or "")
+    knows = inventory.jar_knows_version(jar, target) if j.get("project") == "velocity" else None
+    out.append({"what": f"{j.get('project') or 'proxy'} {j.get('version') or ''}".strip(), "ok": knows,
+                "note": None if knows else (f"doesn't list {target} yet; a newer build is needed" if knows is False
+                                            else "couldn't read its version list")})
+    for p in o.get("plugins") or []:
+        n = p["name"].lower()
+        path = os.path.join(o["dir"], "plugins", p["file"])
+        if n in PROXY_TRANSLATORS:
+            k = inventory.jar_knows_version(path, target)
+            out.append({"what": f"{p['name']} {p['version']}", "ok": k, "plugin": p["name"],
+                        "note": None if k else f"doesn't know {target}; players on other versions couldn't join"})
+        elif n.startswith("geyser"):
+            k = inventory.jar_knows_version(path, target, r"Protocol|Codec|Version")
+            out.append({"what": f"{p['name']} {p['version']}", "ok": True if k else None, "plugin": p["name"],
+                        "note": None if k else f"speaks an older Java version than {target}; Bedrock players then rely on ViaVersion"})
+    return out
+
+
+def _pin_info(o, j):
+    """The download URL of the exact build installed, and whether Crafty's Update button points at it."""
+    if j.get("project") not in sources.FILL_PROJECTS or not j.get("build") or not j.get("version"):
+        return
+    try:
+        b = next((b for b in sources._all_builds(j["project"], j["version"]) if b["id"] == j["build"]), None)
+        if b:
+            o["build_url"] = sources.fill_build_info(j["project"], j["version"], b)["url"]
+            o["update_url_pinned"] = bool(o["build_url"]) and o.get("update_url") == o["build_url"]
+    except Exception:
+        pass
+
+
 def plan(s, target=None):
     """Overview + server-jar candidate + per-plugin status for a target MC version."""
     o = overview(s)
@@ -224,6 +302,8 @@ def plan(s, target=None):
             except Exception:
                 pass
 
+    _plan_expansions(o, proxy)
+
     if o["mc_change"]:
         for p in o["plugins"]:
             if p["status"] == "no_compatible":
@@ -236,11 +316,12 @@ def plan(s, target=None):
                 o["warnings"].append(f"{p['name']} is held, so it stays at {p['version']} on {target}.")
             elif p.get("candidate", {}) and p["candidate"].get("compat") == "unknown":
                 o["warnings"].append(f"{p['name']}: its source doesn't say which Minecraft versions it supports.")
-    if o["update_url"] and not proxy:
+    _pin_info(o, j)
+    if o["update_url"] and not proxy and not o.get("update_url_pinned"):
         m = re.search(r"/(\d+(?:\.\d+)+)/?", o["update_url"])
         if "latest" in o["update_url"].lower() or not m:
             o["warnings"].append("Crafty's own Update button for this server downloads the newest Paper "
-                                 "(it may jump Minecraft versions). Use Craftsmith to update instead.")
+                                 "(it may jump Minecraft versions). Pin it to this build below, or use Craftsmith to update.")
     o["counts"] = {k: sum(1 for p in o["plugins"] if p.get("status") == k)
                    for k in ("update", "current", "no_compatible", "unknown", "held", "error", "manual")}
     o["counts"]["repackaged"] = sum(1 for p in o["plugins"] if p.get("repackaged"))
