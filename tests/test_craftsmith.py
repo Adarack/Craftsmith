@@ -629,6 +629,9 @@ class TestRehearsal(WithWorld):
         os.makedirs(os.path.join(w.sdir, "plugins", "LuckPerms"))
         with open(os.path.join(w.sdir, "plugins", "LuckPerms", "config.yml"), "w") as f:
             f.write("storage-method: MariaDB\nmessaging-service: redis\n")
+        os.makedirs(os.path.join(w.sdir, "plugins", "VentureChat"))
+        with open(os.path.join(w.sdir, "plugins", "VentureChat", "config.yml"), "w") as f:
+            f.write("# Logging chat to a mysql database\nmysql:\n  enabled: true\n  host: mariadb\n  database: VentureChat\n")
         make_jar(os.path.join(w.sdir, "plugins", "EssentialsDiscord.jar"), "EssentialsDiscord", "2.22.0")
         make_jar(os.path.join(w.sdir, "plugins", "EssentialsDiscordLink.jar"), "EssentialsDiscordLink", "2.22.0", ["EssentialsDiscord"])
         with open(os.path.join(w.sdir, "logs", "latest.log"), "w") as f:
@@ -671,6 +674,9 @@ class TestRehearsal(WithWorld):
         self.assertEqual(res["rehearsal"]["left_out"], ["EssentialsDiscord", "EssentialsDiscordLink"])
         self.assertIn("A-2.0.jar", os.listdir(os.path.join(b, "plugins")))           # the change ran on the copy
         self.assertEqual(w.jars(), ["A-1.0.jar", "B.jar", "C.jar", "EssentialsDiscord.jar", "EssentialsDiscordLink.jar"])  # the real one is untouched
+        self.assertIn("enabled: false", open(os.path.join(b, "plugins", "VentureChat", "config.yml")).read())
+        self.assertIn("enabled: true", open(os.path.join(w.sdir, "plugins", "VentureChat", "config.yml")).read())
+        self.assertEqual(res["rehearsal"]["disconnected"], ["VentureChat"])
         self.assertEqual(len(res["noise"]), 1)       # the voice-chat port error doesn't count
         self.assertEqual(res["new_issues"], [])
 
@@ -686,6 +692,22 @@ class TestRehearsal(WithWorld):
         settings.update({"sandbox_server": SID})
         with self.assertRaises(RuntimeError):
             rehearse.run(403, self.w.server, {}, lambda m: None, jobs._apply, jobs.Progress, jobs._stop)
+
+
+class TestExternalDbDetection(unittest.TestCase):
+    def test_cases(self):
+        cases = {
+            "blacklist:\n    logging:\n        database:\n            enable: false\n            dsn: jdbc:mysql://localhost:3306/minecraft\n": None,
+            "mysql:\n  enabled: true\n  host: mariadb\n": "flag",
+            "mysql:\n  enabled: false\n  host: mariadb\n": None,
+            "use-mysql: true\nmysql-host: 127.0.0.1\n": "flag",
+            "Database:\n  Type: SQLite\n  MySQL:\n    Host: mariadb\n": None,
+            "Database:\n  Type: MySQL\n  MySQL:\n    Host: mariadb\n": "selector",
+            "storage:\n  mysql:\n    address: db.example.net\n": "host",
+        }
+        for text, how in cases.items():
+            got = rehearse._external_db(text)
+            self.assertEqual(got and got["how"], how, text)
 
 
 class TestRecheck(WithWorld):

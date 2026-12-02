@@ -402,7 +402,13 @@ async function rehearse(){
   if(!confirm(`Rehearse on ${box}?\n\n${c.lines.join("\n")}\n\n${box} is overwritten with a copy of ${p.name} (its world, plugins and settings). `
     + `${p.name} keeps running. In the copy LuckPerms uses a local database and Discord/web-map plugins are left out. `
     + `The change runs on the copy, ${box} starts, Craftsmith reads its log, then stops it.`)) return;
-  try{ return await run(api(`/api/servers/${p.id}/rehearse`, c.body)); }
+  try{ const r = await api(`/api/servers/${p.id}/rehearse`, c.body); if(r.job) showJob(r.job); }
+  catch(e){ alert(e.message); }
+}
+async function rehearseAnyway(id){
+  const j = await api(`/api/jobs/${id}`);
+  if(!confirm("The copy will connect to the same databases as the real server, and a plugin update in it could change their tables. Go ahead?")) return;
+  try{ const r = await api(`/api/servers/${j.server_id}/rehearse`, Object.assign({}, j.request, {allow_external_db:true})); if(r.job) showJob(r.job); }
   catch(e){ alert(e.message); }
 }
 async function pinUpdate(){
@@ -918,7 +924,8 @@ async function renderSettings(){
       <span class="mut small">Craftsmith overwrites it with a copy of the server being rehearsed. Use one made for this.</span></div>
     <div class="row" style="margin-top:6px">Leave out of the copy <input type="text" id="sskip" value="${esc(s.sandbox_skip)}" style="flex:1"></div>
     <div class="mut small" style="margin-top:4px">Plugin names, comma-separated: ones that reach the outside world (Discord bots, vote listeners, web maps). Plugins that need them are left out too.
-      LuckPerms is switched to a local database in the copy. Other plugins whose settings point at an external database stop a rehearsal unless you allow it.</div>
+      LuckPerms is switched to a local database in the copy, and other plugins' database connections that have an on/off switch (VentureChat's chat log, CoreProtect's use-mysql) are switched off.
+      A plugin that picks its database with a type setting (type: mysql) stops a rehearsal unless you allow it.</div>
   </div>
   <div class="card"><h2>After a start</h2>
     <div class="row">Read the log again <input type="number" id="rchk" min="0" max="1440" value="${s.recheck_minutes}" style="width:80px"> minutes after a start <span class="mut small">(0 = off) for errors that only show once the server's been running</span></div>
@@ -1136,10 +1143,12 @@ async function showJob(id){
     ${active(j)?bar(j)+`<div class="mut small" style="margin-bottom:8px">Estimated from the last backup's size and the last start's time.</div>`:""}
     <pre class="log">${esc(j.log||"…")}</pre>
     ${r.error?`<div class="bad">${esc(r.error)}</div>`:""}
+    ${j.kind==="rehearse"&&r.error&&r.error.includes("external database")?`<div class="row" style="margin-top:6px"><button class="danger" onclick="rehearseAnyway(${j.id})">Rehearse anyway (the copy connects to those databases)</button></div>`:""}
     ${r.rehearsal?`<h3>Rehearsal on ${esc(r.rehearsal.sandbox)}</h3><ul class="msgs small">
       ${r.started===false?`<li class="bad">The copy didn't start with this change.</li>`:r.started?`<li class="ok">The copy started with this change.</li>`:""}
       ${(r.rehearsal.left_out||[]).length?`<li class="mut">Left out of the copy: ${esc(r.rehearsal.left_out.join(", "))}</li>`:""}
       ${(r.noise||[]).length?`<li class="mut">${r.noise.length} port error(s) not counted (the copy shares ports with the real server): ${esc(r.noise.map(i=>i.subject).join("; ").slice(0,200))}</li>`:""}
+      ${(r.rehearsal.disconnected||[]).length?`<li class="mut">Database connection switched off in the copy: ${esc(r.rehearsal.disconnected.join(", "))}</li>`:""}
       ${(r.rehearsal.external_db||[]).length?`<li class="warn">Connected to the real database: ${esc(r.rehearsal.external_db.join(", "))}</li>`:""}</ul>`:""}
     ${r.recheck?`<div class="${(r.recheck.new_issues||[]).length?"bad":"ok"} small" style="margin:6px 0">Second log check (${new Date(r.recheck.time*1000).toLocaleTimeString()}): ${(r.recheck.new_issues||[]).length?r.recheck.new_issues.length+" new error(s) since the start":"no new errors"}</div>`:""}
     ${iss.length?`<h3>Errors in the log after start</h3><ul class="msgs">${iss.map(i=>{const isNew=(r.new_issues||[]).some(x=>x.line===i.line);return `<li class="${isNew?"bad":"mut"}"><b>${esc(i.subject||i.kind)}</b> ${esc(i.cause||"")} ${isNew?"<span class='pill bad'>new</span>":"<span class='small'>(was there before)</span>"}</li>`}).join("")}</ul>`:""}`;

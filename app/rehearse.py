@@ -7,7 +7,8 @@ may overwrite. The real server keeps running. In the copy:
     migrate the shared database the real servers use
   - plugins that talk to the outside (Discord bots, vote listeners, web maps, ...) are left out,
     along with plugins that need them
-  - other plugins whose settings point at an external database stop the rehearsal unless allowed
+  - other plugins' database connections that hang on an enable flag are switched off; ones it
+    can't switch off safely (a type: mysql selector, ...) stop the rehearsal unless allowed
 Then the change runs on the sandbox like a normal apply (no backup), the sandbox starts, its log is
 read against the real server's last start, and the sandbox is stopped again."""
 import os, re, shutil, time
@@ -18,8 +19,80 @@ SKIP_ALWAYS = {"session.lock"}
 SKIP_TOP = {"logs", "crash-reports", "debug"}
 NOISE = re.compile(r"address already in use|BindException|failed to bind|bind (?:to )?port|port \d+ (?:is )?(?:already )?in use|"
                    r"Failed to run voice chat at UDP port", re.I)
-EXTERNAL_DB = re.compile(r"jdbc:(?:mysql|mariadb|postgresql)|^\s*(?:type|storage-method|storage-type|database-type|driver|"
-                         r"method|backend)\s*:\s*['\"]?(?:mysql|mariadb|postgres(?:ql)?|mongodb|redis)\b", re.I | re.M)
+DB_WORD = re.compile(r"mysql|mariadb|postgres|sql|database|^db$|storage|data-?source", re.I)
+DB_VALUE = re.compile(r"^(mysql|mariadb|postgres(ql)?|mongodb|redis)$", re.I)
+JDBC = re.compile(r"jdbc:(mysql|mariadb|postgresql)", re.I)
+FLAG_KEYS = {"enable", "enabled", "use", "active", "use-mysql", "use-sql", "mysql-enabled", "usemysql", "mysql"}
+SELECTOR_KEYS = {"type", "storage-method", "storage-type", "database-type", "driver", "method", "backend", "storage", "database"}
+ADDRESS_KEYS = {"host", "hostname", "address", "dsn", "url", "jdbc-url", "server", "ip"}
+LOCAL = re.compile(r"^(localhost|127\.0\.0\.1|::1|)$", re.I)
+
+
+def _yaml_pairs(text, with_lines=False):
+    """(path tuple, value[, line index]) for every 'key: value' line of a YAML-ish file, by indentation."""
+    stack, out = [], []
+    for n, line in enumerate(text.splitlines()):
+        if not line.strip() or line.lstrip().startswith(("#", "-")):
+            continue
+        m = re.match(r"^(\s*)([^:#]+?)\s*:(?:\s+(.*))?$", line)
+        if not m:
+            continue
+        ind, key, val = len(m.group(1)), m.group(2).strip().strip("'\"").lower(), (m.group(3) or "").split(" #")[0].strip().strip("'\"")
+        while stack and stack[-1][0] >= ind:
+            stack.pop()
+        path = tuple(k for _, k in stack) + (key,)
+        out.append((path, val, n) if with_lines else (path, val))
+        if not val:
+            stack.append((ind, key))
+    return out
+
+
+def _uses_external_db(text):
+    return _external_db(text) is not None
+
+
+def _external_db(text):
+    """Does a plugin's settings file switch on a connection to an external database? None, or
+    {"how": "flag", "line": index of the true flag} (the copy can switch it off) or {"how": "selector"/"host"}."""
+    pairs = _yaml_pairs(text, with_lines=True)
+    vals = {p: v for p, v, _ in pairs}
+    lines = {p: n for p, _, n in pairs}
+    truthy = lambda v: v.lower() in ("true", "yes", "on")
+    # a selector naming a database (storage-method: mysql, type: MARIADB, ...)
+    for p, v, _ in pairs:
+        if p[-1] in SELECTOR_KEYS and DB_VALUE.match(v):
+            return {"how": "selector"}
+    # flat switches (CoreProtect's use-mysql: true)
+    for p, v, n in pairs:
+        if len(p) == 1 and re.fullmatch(r"(use-?(my)?sql|mysql-?enabled|use-?database)", p[0]) and truthy(v):
+            return {"how": "flag", "line": n}
+    pairs = [(p, v) for p, v, _ in pairs]
+    # a database block with an address: on when its flag is on; off when its flag is off; without a
+    # flag, on when a selector elsewhere doesn't say otherwise and the address isn't the sample localhost
+    for p, v in pairs:
+        if not (JDBC.search(v) or (p[-1] in ADDRESS_KEYS and any(DB_WORD.search(k) for k in p[:-1]))):
+            continue
+        block = p[:-1]
+        flag, flag_path = None, None
+        for depth in range(len(block), 0, -1):  # the nearest enable/use flag, in this block or a parent
+            for k in FLAG_KEYS:
+                f = vals.get(block[:depth] + (k,))
+                if f is not None and f.lower() in ("true", "false", "yes", "no", "on", "off"):
+                    flag, flag_path = truthy(f), block[:depth] + (k,)
+                    break
+            if flag is not None:
+                break
+        if flag is True:
+            return {"how": "flag", "line": lines[flag_path]}
+        if flag is False:
+            continue
+        sel = [vv for pp, vv in pairs if pp[-1] in SELECTOR_KEYS and vv and len(pp) <= len(block)]
+        if sel and not any(DB_VALUE.match(x) for x in sel):
+            continue  # e.g. Type: SQLite next to an unused MySQL section
+        host = JDBC.sub("", v).lstrip("/").split(":")[0].split("/")[0] if JDBC.search(v) else v.split(":")[0]
+        if not LOCAL.match(host.strip()):
+            return {"how": "host"}
+    return None
 
 
 def sandbox_server():
@@ -49,9 +122,10 @@ def _size(path):
     return total
 
 
-def external_db_plugins(sdir):
+def external_db_plugins(sdir, details=False):
     """Plugins (other than LuckPerms, which the rehearsal switches to H2) whose settings point at an
-    external database: a rehearsal of them would connect to the real one."""
+    external database: a rehearsal of them would connect to the real one. With details:
+    [(plugin folder, settings file, reason)]."""
     out = []
     pdir = os.path.join(sdir, "plugins")
     if not os.path.isdir(pdir):
@@ -61,16 +135,31 @@ def external_db_plugins(sdir):
         if not os.path.isdir(full) or d.lower() == "luckperms":
             continue
         for fn in os.listdir(full):
-            if not fn.lower().endswith((".yml", ".yaml", ".properties", ".conf", ".toml")):
+            if not fn.lower().endswith((".yml", ".yaml", ".conf")) or "example" in fn.lower():
                 continue
             try:
                 with open(os.path.join(full, fn), encoding="utf-8", errors="replace") as f:
-                    if EXTERNAL_DB.search(f.read(200000)):
-                        out.append(d)
-                        break
+                    why = _external_db(f.read(400000))
             except OSError:
-                pass
+                continue
+            if why:
+                out.append((d, fn, why) if details else d)
+                if not details:
+                    break
     return out
+
+
+def _disconnect(sdir, found, log):
+    """In the copy, switch off database connections that hang on an enable flag."""
+    for d, fn, why in found:
+        path = os.path.join(sdir, "plugins", d, fn)
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().split("\n")
+        n = why["line"]
+        lines[n] = re.sub(r":(\s*)['\"]?(true|yes|on)['\"]?", r":\1false", lines[n], count=1, flags=re.I)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+        log(f"{d}'s database connection ({fn}: {lines[n].strip()}) is switched off in the copy")
 
 
 def _copy(src, dst, total, progress):
@@ -167,9 +256,10 @@ def run(jid, server, req, log, apply_fn, progress_cls, stop_fn):
     if os.path.abspath(box_dir) in (os.path.abspath(src_dir), "/", os.path.abspath(config.DATA_DIR)) or not os.path.isdir(box_dir):
         raise RuntimeError(f"the sandbox folder {box_dir} doesn't look right")
 
-    dbs = external_db_plugins(src_dir)
     skip = _skip_names()
-    dbs = [d for d in dbs if d.lower() not in skip]
+    found = [x for x in external_db_plugins(src_dir, details=True) if x[0].lower() not in skip]
+    switchable = [x for x in found if x[2]["how"] == "flag"]
+    dbs = sorted({x[0] for x in found if x[2]["how"] != "flag"})
     if dbs and not req.get("allow_external_db"):
         raise RuntimeError("these plugins' settings point at an external database, and a rehearsal would connect to "
                            "the real one: " + ", ".join(dbs) + ". Add them to the left-out list in Settings, or "
@@ -216,6 +306,7 @@ def run(jid, server, req, log, apply_fn, progress_cls, stop_fn):
                    {"server-port": port, "query.port": port, "enable-rcon": "false"})
         log(f"The copy listens on port {port} with RCON off")
     _luckperms_local(box_dir, log)
+    _disconnect(box_dir, switchable, log)
     left_out = _strip(box_dir, skip, log)
 
     # the change itself, on the sandbox: no backup, always started so the log can be read
@@ -240,6 +331,6 @@ def run(jid, server, req, log, apply_fn, progress_cls, stop_fn):
          "done_with_errors": f"Rehearsal found {len(real)} new error(s); see below",
          "failed_start": "Rehearsal failed: the copy didn't start"}[status])
     return {"rehearsal": {"sandbox": box.get("server_name"), "sandbox_id": box["server_id"], "left_out": left_out,
-                          "external_db": dbs, "size": total},
+                          "external_db": dbs, "disconnected": sorted({x[0] for x in switchable}), "size": total},
             "started": res.get("started"), "issues": res.get("issues") or [], "new_issues": real, "noise": noise,
             "manifest": res.get("manifest"), "_status": status}
