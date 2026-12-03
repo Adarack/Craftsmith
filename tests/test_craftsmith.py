@@ -923,6 +923,41 @@ class TestForwarding(unittest.TestCase):
             checks.compare("../etc", dirs)
 
 
+class TestHandlerNames(unittest.TestCase):
+    def test_no_local_shadows_a_module(self):
+        """A local variable named like an imported module makes every use of that module in the same
+        function fail (UnboundLocalError). It happened twice in the request dispatcher (files, checks)."""
+        import ast
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app", "server.py")).read()
+        tree = ast.parse(src)
+        modules = {a.asname or a.name for n in tree.body if isinstance(n, ast.Import) for a in n.names}
+        bad = []
+        for fn in ast.walk(tree):
+            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for n in ast.walk(fn):
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id in modules:
+                        bad.append(f"{fn.name}: {n.id} (line {n.lineno})")
+        self.assertEqual(bad, [])
+
+    def test_new_routes_through_the_dispatcher(self):
+        h = server.H.__new__(server.H)
+        sent = []
+        h._send = lambda code, body, ctype=None: sent.append((code, body))
+        saved = (checks.forwarding, checks.bedrock)
+        checks.forwarding, checks.bedrock = (lambda: []), (lambda: [])
+        try:
+            h._dispatch("GET", "/api/checks/forwarding", {})
+            h._dispatch("GET", "/api/bedrock", {})
+            h._body = lambda: {"scope": "*", "key": "error|x", "subject": "x"}
+            h._dispatch("POST", "/api/accepted", {})
+            h._body = lambda: {"scope": "*", "key": "error|x", "remove": True}
+            h._dispatch("POST", "/api/accepted", {})
+        finally:
+            checks.forwarding, checks.bedrock = saved
+        self.assertEqual([c for c, _ in sent], [200, 200, 200, 200])
+        self.assertEqual(sent[-1][1]["accepted"], [])
+
+
 def tearDownModule():
     shutil.rmtree(TMP, ignore_errors=True)
 

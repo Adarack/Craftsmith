@@ -434,16 +434,16 @@ class H(BaseHTTPRequestHandler):
                     if p.get("kind") not in sources.PROXIES:
                         p = cached_plan(s["server_id"], target)
                     else:
-                        checks = planner.proxy_checks(p, target)
+                        pchecks = planner.proxy_checks(p, target)
                         by_name = {x["name"]: x for x in p.get("plugins") or []}
-                        for c in checks:
+                        for c in pchecks:
                             x = by_name.get(c.get("plugin"))
                             if c["ok"] is False and x and x.get("status") == "update":
                                 c["note"] += f" (an update to {x['candidate']['version']} is available)"
-                        if checks[0]["ok"] is False and p.get("server_update"):
-                            checks[0]["note"] += f" (build {p['server_update']['build']} is available)"
-                        proxies.append({"id": p["id"], "name": p["name"], "checks": checks,
-                                        "blockers": [f"{c['what']}: {c['note']}" for c in checks if c["ok"] is False]})
+                        if pchecks[0]["ok"] is False and p.get("server_update"):
+                            pchecks[0]["note"] += f" (build {p['server_update']['build']} is available)"
+                        proxies.append({"id": p["id"], "name": p["name"], "checks": pchecks,
+                                        "blockers": [f"{c['what']}: {c['note']}" for c in pchecks if c["ok"] is False]})
                         continue
                     reh = next((j for j in store.jobs(p["id"], limit=200) if j["kind"] == "rehearse"
                                 and (j.get("request") or {}).get("target") == target), None)
