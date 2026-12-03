@@ -9,7 +9,7 @@ os.environ["DATA_DIR"] = os.path.join(TMP, "data")
 os.makedirs(os.environ["DATA_DIR"], exist_ok=True)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
 
-import addons, crafty, dlcache, files, housekeeping, inventory, jobs, net, planner, rehearse, server, settings, sources, store  # noqa: E402
+import addons, checks, crafty, dlcache, files, housekeeping, inventory, jobs, net, planner, rehearse, server, settings, sources, store  # noqa: E402
 
 SID = "11111111-2222-3333-4444-555555555555"
 
@@ -750,6 +750,177 @@ class TestNewSettings(unittest.TestCase):
         s = settings.update({"recheck_minutes": 15, "pin_update_url": True})
         self.assertEqual((s["recheck_minutes"], s["pin_update_url"]), (15, True))
         settings.update({"recheck_minutes": 10, "pin_update_url": False})
+
+
+class TestWhoAndAccepted(WithWorld):
+    def test_job_records_who_asked(self):
+        jobs.set_user("alice")
+        saved = jobs._q
+        jobs._q = __import__("queue").Queue()  # don't let the real worker pick it up
+        try:
+            jid = jobs.submit(self.w.server, "backup", {"action": "backup"})
+        finally:
+            jobs._q = saved
+            jobs.set_user(None)
+        self.assertEqual(store.job(jid)["user"], "alice")
+        self.assertEqual(store.jobs(SID, limit=1)[0]["user"], "alice")
+        store.job_set(jid, status="done")
+
+    def test_accepted_errors_dont_count(self):
+        w = self.w
+
+        def start(sid, log=print):
+            with open(os.path.join(w.sdir, "logs", "latest.log"), "w") as f:
+                f.write("[12:00:00] [Server thread/ERROR]: [Essentials] You are running an unsupported server version!\n"
+                        "[12:00:01] [Server thread/INFO]: Done (1.0s)! For help, type help\n")
+        for mod, name, val in ((crafty, "start", start),
+                               (jobs, "_watch_start", lambda sdir, t, log, timeout=None, tick=None: inventory.log_health(sdir))):
+            self.saved.setdefault((mod, name), getattr(mod, name))
+            setattr(mod, name, val)
+        res = jobs._start_and_check(SID, w.sdir, lambda m: None, known=set())
+        self.assertEqual(res["_status"], "done_with_errors")
+        key = res["new_issues"][0]["key"]
+        store.accept("*", key, "Essentials unsupported version", "test")
+        try:
+            res = jobs._start_and_check(SID, w.sdir, lambda m: None, known=set())
+            self.assertEqual(res["_status"], "done")
+            self.assertEqual(len(res["accepted"]), 1)
+        finally:
+            store.unaccept("*", key)
+
+
+class TestRehearsalGate(unittest.TestCase):
+    def test_passed_rehearsal(self):
+        sid = "gate-0000-0000"
+        self.assertIsNone(jobs.passed_rehearsal(sid, "26.2"))
+        jid = store.job_create(sid, "G", "rehearse", {"target": "26.2"})
+        store.job_set(jid, status="done_with_errors", finished=time.time())
+        self.assertIsNone(jobs.passed_rehearsal(sid, "26.2"))
+        jid = store.job_create(sid, "G", "rehearse", {"target": "26.2"})
+        store.job_set(jid, status="done", finished=time.time())
+        self.assertEqual(jobs.passed_rehearsal(sid, "26.2")["id"], jid)
+        self.assertIsNone(jobs.passed_rehearsal(sid, "26.3"))
+
+
+class TestSpark(WithWorld):
+    def test_measure_and_compare(self):
+        w = self.w
+        path = os.path.join(w.sdir, "logs", "latest.log")
+        with open(path, "w") as f:
+            f.write("old line\n")
+
+        def command(sid, text):
+            with open(path, "a") as f:
+                f.write("[06:36:15] [Paper Async Task Handler Thread - 0/INFO]: [⚡] TPS from last 5s, 10s, 1m, 5m, 15m:\n"
+                        "[06:36:15] [Paper Async Task Handler Thread - 0/INFO]: [⚡]  20.0, *20.0, *19.9, *20.0, 20.0\n"
+                        "[06:36:15] [Paper Async Task Handler Thread - 0/INFO]: [⚡] Tick durations (min/med/95%ile/max ms) from last 10s, 1m:\n"
+                        "[06:36:15] [Paper Async Task Handler Thread - 0/INFO]: [⚡]  0.1/0.1/0.1/49.8;  0.1/2.5/8.0/49.8\n")
+        self.saved.setdefault((crafty, "command"), crafty.command)
+        crafty.command = command
+        r = jobs.measure(SID, w.sdir, wait=3)
+        self.assertEqual((r["tps_1m"], r["mspt_med_1m"], r["mspt_95_1m"]), (19.9, 2.5, 8.0))
+        self.assertIsNone(jobs.perf_regressed(r, dict(r, mspt_95_1m=12.0)))
+        self.assertIn("tick", jobs.perf_regressed(r, dict(r, mspt_95_1m=30.0)))
+        self.assertIn("TPS", jobs.perf_regressed(r, dict(r, tps_1m=15.0)))
+
+
+class TestBackupChecks(unittest.TestCase):
+    def test_verify_zip(self):
+        good = os.path.join(TMP, "good.zip")
+        with zipfile.ZipFile(good, "w") as z:
+            z.writestr("world/level.dat", b"x" * 1000)
+            for i in range(40):
+                z.writestr(f"world/region/r.{i}.mca", os.urandom(200))
+        self.assertIn("1 level.dat", crafty.verify_zip(good))
+        bad = os.path.join(TMP, "bad.zip")
+        data = bytearray(open(good, "rb").read())
+        i = data.find(b"x" * 100)
+        data[i:i + 10] = b"y" * 10  # damage level.dat's content (stored uncompressed): CRC fails
+        open(bad, "wb").write(bytes(data))
+        with self.assertRaises(crafty.CraftyError):
+            crafty.verify_zip(bad)
+
+    def test_refuses_when_the_disk_is_full(self):
+        loc = os.path.join(TMP, "bk", "b1")
+        os.makedirs(loc, exist_ok=True)
+        conf = {"backup_id": "b1", "backup_name": "Craftsmith", "backup_location": os.path.join(TMP, "bk"), "backup_type": "zip_vault"}
+        saved = {n: getattr(crafty, n) for n in ("pick_backup", "backup_files", "_expected_size", "backup_status", "action")}
+        saved_du = crafty.shutil.disk_usage
+        crafty.pick_backup = lambda sid, log=print, create=True: conf
+        crafty.backup_files = lambda sid, bid: []
+        crafty._expected_size = lambda sid, c, before: 10 * 2**30
+        crafty.backup_status = lambda sid, bid: {}
+        crafty.action = lambda *a: (_ for _ in ()).throw(AssertionError("must not start a backup"))
+        crafty.shutil.disk_usage = lambda p: type("U", (), {"free": 2 * 2**30})()
+        try:
+            with self.assertRaises(crafty.CraftyError) as e:
+                crafty.run_backup("x", lambda m: None)
+            self.assertIn("not enough room", str(e.exception))
+        finally:
+            for n, v in saved.items():
+                setattr(crafty, n, v)
+            crafty.shutil.disk_usage = saved_du
+
+
+class TestForwarding(unittest.TestCase):
+    def _server(self, root, name, props, paper=None, spigot=""):
+        d = os.path.join(root, name)
+        os.makedirs(os.path.join(d, "config"))
+        with open(os.path.join(d, "server.properties"), "w") as f:
+            f.write(props)
+        if paper is not None:
+            with open(os.path.join(d, "config", "paper-global.yml"), "w") as f:
+                f.write(paper)
+        with open(os.path.join(d, "spigot.yml"), "w") as f:
+            f.write(spigot)
+        return d
+
+    def test_rules(self):
+        root = tempfile.mkdtemp(dir=TMP)
+        proxy = os.path.join(root, "proxy")
+        os.makedirs(proxy)
+        with open(os.path.join(proxy, "velocity.toml"), "w") as f:
+            f.write('online-mode = true\nplayer-info-forwarding-mode = "modern"\nforwarding-secret-file = "forwarding.secret"\n'
+                    '[servers]\n\tlobby = "host:25566"\n\ttry = ["lobby"]\n[advanced]\n')
+        with open(os.path.join(proxy, "forwarding.secret"), "w") as f:
+            f.write("abcdefghijkl")
+        good = self._server(root, "good", "online-mode=false\nserver-port=25566\n",
+                            "proxies:\n  velocity:\n    enabled: true\n    online-mode: false\n    secret: 'abcdefghijkl'\n")
+        open_ = self._server(root, "open", "online-mode=false\nserver-port=25599\n", "proxies:\n  velocity:\n    enabled: false\n")
+        wrong = self._server(root, "wrong", "online-mode=false\nserver-port=25567\n",
+                             "proxies:\n  velocity:\n    enabled: true\n    online-mode: true\n    secret: 'nope'\n")
+        servers = [{"server_id": n, "server_name": n, "path": d, "executable": "x.jar"} for n, d in
+                   (("proxy", proxy), ("good", good), ("open", open_), ("wrong", wrong))]
+        saved = (planner.list_servers, planner.overview, planner.server_dir)
+        planner.list_servers = lambda: servers
+        planner.overview = lambda s: {"kind": "velocity" if s["server_id"] == "proxy" else "paper"}
+        planner.server_dir = lambda s: s["path"]
+        try:
+            out = {x["name"]: x for x in checks.forwarding()}
+        finally:
+            planner.list_servers, planner.overview, planner.server_dir = saved
+        lv = lambda n: [c["level"] for c in out[n]["checks"]]
+        self.assertIn("warn", lv("proxy"))                 # 12-character secret
+        self.assertNotIn("bad", lv("good"))
+        self.assertIn("warn", lv("good"))                  # velocity online-mode false vs proxy true
+        self.assertIn("bad", lv("open"))                   # offline, no forwarding
+        self.assertTrue(any("doesn't match" in c["text"] for c in out["wrong"]["checks"]))
+
+    def test_compare_masks_secrets(self):
+        root = tempfile.mkdtemp(dir=TMP)
+        dirs = []
+        for n, pw, srv in (("a", "one", "lobby"), ("b", "two", "survival")):
+            d = os.path.join(root, n, "plugins", "X")
+            os.makedirs(d)
+            with open(os.path.join(d, "config.yml"), "w") as f:
+                f.write(f"server: {srv}\ndata:\n  password: {pw}\n  pool: 10\n")
+            dirs.append((n, n, os.path.join(root, n)))
+        r = checks.compare("X", dirs)
+        keys = {d["key"]: d for d in r["diffs"]}
+        self.assertEqual(set(keys), {"server", "data.password"})
+        self.assertEqual(keys["data.password"]["values"], {"a": "•••", "b": "•••"})
+        with self.assertRaises(ValueError):
+            checks.compare("../etc", dirs)
 
 
 def tearDownModule():

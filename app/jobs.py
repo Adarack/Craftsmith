@@ -4,6 +4,11 @@ import json, os, queue, re, shutil, threading, time, zipfile
 import config, crafty, dlcache, inventory, net, planner, rehearse, settings, sources, store
 
 _q = queue.Queue()
+_who = threading.local()  # set per HTTP request by server.py: who is asking (for the job's record)
+
+
+def set_user(user):
+    _who.user = user
 on_finished = None  # set by server.py: called with the server id after every job, in its own thread
 
 
@@ -11,11 +16,11 @@ def rollback_dir(sid, jid):
     return os.path.join(config.DATA_DIR, "rollback", sid, str(jid))
 
 
-def submit(server, kind, request):
+def submit(server, kind, request, user=None):
     sid = server["server_id"]
     if store.active_job(sid):
         raise ValueError("this server already has a job queued or running")
-    jid = store.job_create(sid, server.get("server_name"), kind, request)
+    jid = store.job_create(sid, server.get("server_name"), kind, request, user or getattr(_who, "user", None))
     _q.put((jid, server, kind, request))
     return jid
 
@@ -52,6 +57,62 @@ def worker():
         _q.task_done()
 
 
+SPARK_TPS = re.compile(r"\[⚡\]\s+\*?([\d.]+),\s*\*?([\d.]+),\s*\*?([\d.]+),\s*\*?([\d.]+),\s*\*?([\d.]+)\s*$")
+SPARK_MSPT = re.compile(r"\[⚡\]\s+([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+);\s+([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+)\s*$")
+
+
+def measure(sid, sdir, log=None, wait=8):
+    """Ask spark (bundled with Paper) for TPS and tick times. {tps_1m, tps_5m, mspt_med_1m, mspt_95_1m,
+    mspt_max_1m, at} or None when there's no spark answer."""
+    path = os.path.join(sdir, "logs", "latest.log")
+    try:
+        start = os.path.getsize(path)
+        crafty.command(sid, "spark tps")
+    except Exception as e:
+        if log:
+            log(f"Couldn't measure performance ({e})")
+        return None
+    t0 = time.time()
+    while time.time() - t0 < wait:
+        time.sleep(2)
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                f.seek(start)
+                text = f.read()
+        except OSError:
+            continue
+        tps = mspt = None
+        for line in text.splitlines():
+            m = SPARK_TPS.search(line)
+            if m:
+                tps = [float(x) for x in m.groups()]
+            m = SPARK_MSPT.search(line)
+            if m:
+                mspt = [float(x) for x in m.groups()]
+        if tps and mspt:
+            r = {"tps_1m": tps[2], "tps_5m": tps[3], "mspt_med_1m": mspt[5], "mspt_95_1m": mspt[6],
+                 "mspt_max_1m": mspt[7], "at": time.time()}
+            if log:
+                log(f"Performance: {r['tps_1m']:.1f} TPS, ticks {r['mspt_med_1m']:.1f} ms median / {r['mspt_95_1m']:.1f} ms 95th percentile (1 min)")
+            return r
+    if log:
+        log("spark didn't answer 'spark tps' (no spark?); no performance numbers")
+    return None
+
+
+def perf_regressed(before, after):
+    """A slower server after a change: TPS dropping below 19 from above it, or the 95th-percentile tick
+    time doubling and passing 25 ms (half a tick)."""
+    if not before or not after:
+        return None
+    notes = []
+    if after["tps_1m"] < 19 <= before["tps_1m"]:
+        notes.append(f"TPS {before['tps_1m']:.1f} → {after['tps_1m']:.1f}")
+    if after["mspt_95_1m"] > max(2 * before["mspt_95_1m"], 25):
+        notes.append(f"95th-percentile tick {before['mspt_95_1m']:.1f} → {after['mspt_95_1m']:.1f} ms")
+    return "; ".join(notes) or None
+
+
 def _log_marker(sdir):
     """Identity of the current latest.log (its first line): changes when the server starts again."""
     try:
@@ -83,9 +144,18 @@ def recheck(jid, server, marker):
     if _log_marker(sdir) != marker:
         store.job_log(jid, "Second log check skipped: the server has started again since")
         return
-    seen = {i.get("key") for i in r.get("issues") or []}
+    seen = {i.get("key") for i in r.get("issues") or []} | store.accepted_keys(server["server_id"])
     later = [i for i in inventory.log_health(sdir)["issues"] if i["key"] not in seen]
     r["recheck"] = {"time": time.time(), "new_issues": later}
+    if (r.get("perf") or {}).get("before"):
+        after = measure(server["server_id"], sdir, lambda m: store.job_log(jid, "Second check: " + m))
+        r["perf"]["after"] = after
+        slow = perf_regressed(r["perf"]["before"], after)
+        r["perf"]["regressed"] = slow
+        if slow:
+            store.job_log(jid, f"Second check: the server is slower than before the change ({slow})")
+            later = later + [{"kind": "performance", "subject": f"slower after the change: {slow}", "key": "performance|slower", "line": slow}]
+            r["recheck"]["new_issues"] = later
     if later:
         store.job_log(jid, f"Second log check: {len(later)} new error(s) since the start")
         for i in later:
@@ -148,7 +218,7 @@ def _notify(jid):
     lines += [f"{x['name']} {x['from']} → {x['to']}" for x in m.get("plugins") or []]
     lines += [f"added {x['name']} {x['version']}" for x in m.get("added") or []]
     lines += [f"removed {x['name']}" for x in m.get("removed") or []]
-    text = f"{icon} **{j['server_name']}**: {j['kind']} {j['status'].replace('_', ' ')}"
+    text = f"{icon} **{j['server_name']}**: {j['kind']} {j['status'].replace('_', ' ')}" + (f" (by {j['user']})" if j.get("user") else "")
     if lines:
         text += "\n" + "\n".join("• " + l for l in lines[:12]) + (f"\n…and {len(lines) - 12} more" if len(lines) > 12 else "")
     if r.get("error"):
@@ -271,8 +341,9 @@ def _known_issues(sdir):
     return {i["key"] for i in inventory.log_health(sdir)["issues"]}
 
 
-def _start_and_check(sid, sdir, log, changed_names=(), known=None, prog=None, expected=None):
+def _start_and_check(sid, sdir, log, changed_names=(), known=None, prog=None, expected=None, accept_sid=None):
     known = _known_issues(sdir) if known is None else known
+    ok_keys = store.accepted_keys(accept_sid or sid)
     expected = expected or _expected_start(sdir)
     t = time.time()
     crafty.start(sid, log)
@@ -283,15 +354,19 @@ def _start_and_check(sid, sdir, log, changed_names=(), known=None, prog=None, ex
         log(f"  log: {i['kind']} {i['subject']}" + (f" — {i['cause']}" if i.get("cause") else ""))
     changed = {n.lower() for n in changed_names}
     ours = [i for i in issues if any(c and c in (i.get("subject") or "").lower() for c in changed)]
-    new = [i for i in issues if i["key"] not in known]
+    accepted = [i for i in issues if i["key"] in ok_keys]
+    new = [i for i in issues if i["key"] not in known and i["key"] not in ok_keys]
+    if accepted:
+        log(f"{len(accepted)} error(s) you accepted as harmless aren't counted")
     if issues and not new:
-        log("No new errors (the ones above were there before)")
+        log("No new errors (the ones above were there before, or you accepted them)")
     status = "done"
     if not h["started"]:
         status = "failed_start"
     elif new:
         status = "done_with_errors"
-    return {"started": h["started"], "issues": issues, "new_issues": new, "issues_from_changes": ours, "_status": status}
+    return {"started": h["started"], "issues": issues, "new_issues": new, "accepted": accepted,
+            "issues_from_changes": ours, "_status": status}
 
 
 def _fmt_secs(t):
@@ -470,6 +545,12 @@ def _apply(jid, server, req, log):
         raise RuntimeError("; ".join(p["hard_blockers"]))
     if p["mc_change"] and p["blockers"] and not req.get("force"):
         raise RuntimeError("blocked: " + "; ".join(p["blockers"]))
+    if p["mc_change"] and not req.get("_progress") and settings.get().get("require_rehearsal"):
+        ok = passed_rehearsal(sid, p["target"])
+        if not ok:
+            raise RuntimeError(f"Settings ask for a passed rehearsal before moving to Minecraft {p['target']}, and "
+                               f"{server.get('server_name')} has none from the last 14 days. Rehearse it first.")
+        log(f"Rehearsal {ok['id']} passed for {p['target']}")
 
     by_file = {x["file"]: x for x in p["plugins"]}
     removes = list(dict.fromkeys(req.get("removes") or []))
@@ -672,6 +753,9 @@ def _apply(jid, server, req, log):
             log("Skipping the Crafty backup (as asked)")
 
         # 3. stop (only when something needs it)
+        perf_before = None
+        if need_stop and running_now and not proxy and not req.get("_progress"):
+            perf_before = measure(sid, sdir, log)
         known = _known_issues(sdir)
         expected = _expected_start(sdir)
         was_running = running_now
@@ -783,7 +867,7 @@ def _apply(jid, server, req, log):
     changed = [x["name"] for x, _, _ in items] + [a["name"] for a in manifest["added"]]
     if need_stop and (start_after is True or (start_after == "auto" and was_running)):
         prog.set("start", 0)
-        res = _start_and_check(sid, sdir, log, changed, known, prog, expected)
+        res = _start_and_check(sid, sdir, log, changed, known, prog, expected, req.get("_accept_sid"))
     elif need_stop:
         log("Server was stopped before; leaving it stopped")
         res = {"_status": "done"}
@@ -798,11 +882,23 @@ def _apply(jid, server, req, log):
         else:
             log("Changes load at the next restart" if running_now else "The server is stopped; changes load when it starts")
     res["manifest"] = manifest
+    if perf_before:
+        res["perf"] = {"before": perf_before}
     return res
 
 
 def _exp_dir(sdir, disabled=False):
     return os.path.join(sdir, "plugins", "PlaceholderAPI", "expansions-disabled" if disabled else "expansions")
+
+
+def passed_rehearsal(sid, target, days=14):
+    """The newest rehearsal of this server for `target` that started cleanly (errors you accepted
+    don't count against it), from the last `days` days."""
+    for j in store.jobs(sid, limit=200):
+        if j["kind"] == "rehearse" and j["status"] == "done" and (j.get("request") or {}).get("target") == target \
+                and (j.get("finished") or 0) > time.time() - days * 86400:
+            return j
+    return None
 
 
 def _pick_version(opts, key):

@@ -22,8 +22,12 @@ def db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT, server_id TEXT, server_name TEXT, kind TEXT, status TEXT,
                 created REAL, finished REAL, request TEXT, result TEXT, log TEXT DEFAULT '');
             CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE IF NOT EXISTS accepted (scope TEXT, key TEXT, subject TEXT, who TEXT, at REAL,
+                PRIMARY KEY (scope, key));
             """)
             cols = {r[1] for r in _db.execute("PRAGMA table_info(jobs)")}
+            if "user" not in cols:
+                _db.execute("ALTER TABLE jobs ADD COLUMN user TEXT")
             if "progress" not in cols:
                 _db.execute("ALTER TABLE jobs ADD COLUMN progress REAL DEFAULT 0")
                 _db.execute("ALTER TABLE jobs ADD COLUMN stage TEXT DEFAULT ''")
@@ -74,10 +78,10 @@ def kv_set(k, v):
 
 
 # jobs
-def job_create(server_id, server_name, kind, request):
+def job_create(server_id, server_name, kind, request, user=None):
     with _lock:
-        cur = db().execute("INSERT INTO jobs (server_id, server_name, kind, status, created, request) VALUES (?,?,?,?,?,?)",
-                           (server_id, server_name, kind, "queued", time.time(), json.dumps(request)))
+        cur = db().execute("INSERT INTO jobs (server_id, server_name, kind, status, created, request, user) VALUES (?,?,?,?,?,?,?)",
+                           (server_id, server_name, kind, "queued", time.time(), json.dumps(request), user))
         db().commit()
         return cur.lastrowid
 
@@ -111,13 +115,32 @@ def job(jid):
 
 def jobs(server_id=None, limit=30):
     if server_id:
-        rows = _q("SELECT id, server_id, server_name, kind, status, created, finished, progress, stage, result FROM jobs WHERE server_id=? ORDER BY id DESC LIMIT ?", (server_id, limit))
+        rows = _q("SELECT id, server_id, server_name, kind, status, created, finished, progress, stage, result, user, request FROM jobs WHERE server_id=? ORDER BY id DESC LIMIT ?", (server_id, limit))
     else:
-        rows = _q("SELECT id, server_id, server_name, kind, status, created, finished, progress, stage, result FROM jobs ORDER BY id DESC LIMIT ?", (limit,))
+        rows = _q("SELECT id, server_id, server_name, kind, status, created, finished, progress, stage, result, user, request FROM jobs ORDER BY id DESC LIMIT ?", (limit,))
     for r in rows:
         r["result"] = json.loads(r["result"]) if r.get("result") else None
+        r["request"] = json.loads(r["request"]) if r.get("request") else None
     return rows
 
 
 def active_job(server_id):
     return _q("SELECT id, kind, status, progress, stage FROM jobs WHERE server_id=? AND status IN ('queued','running') ORDER BY id DESC LIMIT 1", (server_id,), one=True)
+
+
+# accepted log errors: scope is a server id or "*" (every server)
+def accepted(server_id=None):
+    rows = _q("SELECT * FROM accepted WHERE scope IN (?, '*') ORDER BY at", (server_id or "*",)) if server_id else _q("SELECT * FROM accepted ORDER BY at")
+    return rows
+
+
+def accepted_keys(server_id):
+    return {r["key"] for r in accepted(server_id)}
+
+
+def accept(scope, key, subject, who):
+    _q("INSERT OR REPLACE INTO accepted VALUES (?,?,?,?,?)", (scope, key, subject, who, time.time()))
+
+
+def unaccept(scope, key):
+    _q("DELETE FROM accepted WHERE scope=? AND key=?", (scope, key))

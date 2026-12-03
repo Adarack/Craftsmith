@@ -97,6 +97,7 @@ def overview(s):
     o["disabled"] = sorted(f for f in os.listdir(dd) if f.endswith(".jar")) if os.path.isdir(dd) else []
     o["holds"] = store.holds(sid)
     o["job"] = store.active_job(sid)
+    o["accepted"] = sorted(store.accepted_keys(sid))
     return o
 
 

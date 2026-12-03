@@ -26,6 +26,7 @@ DEFAULTS = {
     "sandbox_server": "",
     # plugins left out of a rehearsal copy (they'd reach the outside world), plus whatever needs them
     "sandbox_skip": "DiscordSRV, EssentialsDiscord, EssentialsDiscordLink, Votifier, NuVotifier, Plan, BlueMap, dynmap, squaremap, Pl3xMap",
+    "require_rehearsal": False,  # a Minecraft version change needs a passed rehearsal (last 14 days) first
     "recheck_minutes": 10,  # read the log again this long after a start (0 = off)
     "pin_update_url": False,  # point Crafty's Update button at each new build Craftsmith installs
     "schedule": {"enabled": False, "time": "04:00", "when_empty": True, "window_minutes": 120},

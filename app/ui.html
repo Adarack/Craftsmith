@@ -90,6 +90,13 @@ select.vsel.picked{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
       <div class="row" style="margin-top:8px"><select id="readyTarget"></select><button onclick="readiness()">Check</button></div>
       <div id="ready" class="small" style="margin-top:8px"></div>
     </div>
+    <div class="card">
+      <h2>Proxy forwarding</h2>
+      <div class="mut small">Can a backend be joined around the proxy?</div>
+      <div class="row" style="margin-top:8px"><button onclick="forwardingCheck()">Check</button></div>
+      <div id="fwd" class="small" style="margin-top:8px"></div>
+    </div>
+    <div class="card" id="bedrockCard" style="display:none"><h2>Bedrock servers</h2><div id="bedrock" class="small"></div></div>
   </aside>
   <section id="detail"><div class="card empty">Pick a server.</div></section>
 </main>
@@ -304,7 +311,9 @@ function render(){
 
   ${health.length||dups.length?`<div class="card"><h2>Last start <span class="mut small">logs/latest.log${(p.health||{}).started?" · started OK":""}</span></h2>
     ${dups.map(([n,f])=>`<div class="bad">Duplicate plugin <b>${esc(n)}</b>: ${f.map(esc).join(", ")}</div>`).join("")}
-    <table>${health.map(i=>`<tr><td><span class="pill bad">${esc(i.kind.replace("_"," "))}</span></td><td><b>${esc(i.subject)}</b><div class="mut small">${esc(i.cause||i.line)}</div></td></tr>`).join("")}</table></div>`:""}
+    <table>${health.map(i=>{ const ok=(p.accepted||[]).includes(i.key); return `<tr><td><span class="pill ${ok?"":"bad"}">${esc(ok?"accepted":i.kind.replace("_"," "))}</span></td><td><b>${esc(i.subject)}</b><div class="mut small">${esc(i.cause||i.line)}</div></td>
+      <td style="white-space:nowrap;text-align:right">${ok?`<a href="#" class="small" onclick="acceptIssue('${p.id}',${JSON.stringify(i.key).replace(/"/g,"&quot;")},'',true);return false">un-accept</a>`:acceptLinks(p.id,i)}</td></tr>`;}).join("")}</table>
+    <div class="mut small">Accepting an error says it's harmless: it no longer makes a job "done with errors" or fails a rehearsal.</div></div>`:""}
 
   ${p.disabled&&p.disabled.length?`<div class="card"><h2>Disabled plugins</h2>${p.disabled.map(f=>`<div class="row"><span class="v" style="flex:1">${esc(f)}</span><button onclick="enable('${esc(f)}')">Enable</button></div>`).join("")}
     <div class="mut small">Kept in Craftsmith's data folder. Changes take effect at the next restart.</div></div>`:""}
@@ -344,7 +353,7 @@ async function loadJobs(){
   el.innerHTML = `<h2>History</h2>` + (r.jobs.length?`<table>${r.jobs.map(jb=>{
     const m = rb[jb.id];
     const cls = jb.status==="done"?"ok":jb.status==="done_with_errors"?"warn":["running","queued"].includes(jb.status)?"acc":"bad";
-    return `<tr><td class="small mut">${new Date(jb.created*1000).toLocaleString()}</td><td>${esc(jb.kind)}</td>
+    return `<tr><td class="small mut">${new Date(jb.created*1000).toLocaleString()}${jb.user?`<div title="who started it">${esc(jb.user)}</div>`:""}</td><td>${esc(jb.kind)}</td>
       <td style="min-width:150px">${active(jb)?bar(jb):`<span class="pill ${cls}">${esc(jb.status.replaceAll("_"," "))}</span>`}</td>
       <td class="small">${m?[m.server_jar?esc(m.server_jar.from)+" → "+esc(m.server_jar.to):"",...m.plugins.map(x=>esc(x.name)+" "+esc(x.from)+" → "+esc(x.to)),...(m.added||[]).map(x=>"added "+esc(x.name)+" "+esc(x.version)),...(m.removed||[]).map(x=>"removed "+esc(x.name))].filter(Boolean).join("<br>"):(jb.result&&jb.result.error?`<span class="bad">${esc(jb.result.error)}</span>`:"")}</td>
       <td style="white-space:nowrap"><button onclick="showJob(${jb.id})">Log</button>
@@ -410,6 +419,67 @@ async function rehearseAnyway(id){
   if(!confirm("The copy will connect to the same databases as the real server, and a plugin update in it could change their tables. Go ahead?")) return;
   try{ const r = await api(`/api/servers/${j.server_id}/rehearse`, Object.assign({}, j.request, {allow_external_db:true})); if(r.job) showJob(r.job); }
   catch(e){ alert(e.message); }
+}
+function acceptLinks(sid, i){
+  const k = JSON.stringify(i.key).replace(/"/g,"&quot;"), sub = JSON.stringify(i.subject||"").replace(/"/g,"&quot;");
+  return `<span class="small" style="white-space:nowrap">accept: <a href="#" onclick="acceptIssue('${sid}',${k},${sub});return false">this server</a> ·
+    <a href="#" onclick="acceptIssue('*',${k},${sub});return false">all servers</a></span>`;
+}
+async function acceptIssue(scope, key, subject, remove){
+  try{ await api("/api/accepted", {scope, key, subject, remove:!!remove}); }
+  catch(e){ return alert(e.message); }
+  if(state.plan) select(state.plan.id, false);
+  if($("#dlg").open) closeDlg();
+}
+function perfLine(label, x){
+  return `${label}: <b>${x.tps_1m.toFixed(1)}</b> TPS · ticks ${x.mspt_med_1m.toFixed(1)} ms median, ${x.mspt_95_1m.toFixed(1)} ms 95th percentile, ${x.mspt_max_1m.toFixed(0)} ms max`;
+}
+async function applyForReal(id){
+  const j = await api(`/api/jobs/${id}`), q = Object.assign({}, j.request||{});
+  Object.keys(q).forEach(k=>{ if(k.startsWith("_")||k==="allow_external_db") delete q[k]; });
+  q.backup = true;
+  if(!confirm(`Apply the rehearsed change to the real ${j.server_name}?\n\nCrafty backup → stop → swap → start → log check, like Apply selected.`)) return;
+  try{ const r = await api(`/api/servers/${j.server_id}/apply`, q); if(r.job) showJob(r.job); }
+  catch(e){ alert(e.message); }
+}
+async function rehearseAll(){
+  const t = $("#readyTarget").value;
+  if(!confirm(`Rehearse Minecraft ${t} for every server, one after another, on ${srvName((state.cfg||{}).sandbox_server)}?\n\nEach copy gets the ${t} server jar and its plugin updates for ${t}. The real servers aren't changed.`)) return;
+  try{ const r = await api("/api/rehearse-all", {target:t});
+    alert(r.started.map(x=>`${x.name}: ${x.job?"rehearsal queued (job "+x.job+")":x.error}`).join("\n")); loadServers(); }
+  catch(e){ alert(e.message); }
+}
+async function forwardingCheck(){
+  $("#fwd").textContent = "Checking…";
+  try{
+    const r = await api("/api/checks/forwarding");
+    const cls = {bad:"bad", warn:"warn", ok:"ok", info:"mut"};
+    $("#fwd").innerHTML = r.servers.map(x=>{ const worst = x.checks.some(c=>c.level==="bad")?"bad":x.checks.some(c=>c.level==="warn")?"warn":"ok";
+      return `<div style="margin:6px 0"><b>${esc(x.name)}</b> <span class="mut">${esc(x.role)}</span> <span class="pill ${worst}">${worst==="ok"?"fine":worst==="bad"?"problem":"check"}</span>
+        <ul class="msgs small">${x.checks.map(c=>`<li class="${cls[c.level]}">${esc(c.text)}</li>`).join("")}</ul></div>`;}).join("") || `<span class="mut">No Java servers.</span>`;
+  }catch(e){ $("#fwd").innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
+}
+async function loadBedrock(){
+  try{
+    const r = await api("/api/bedrock");
+    if(!r.servers.length) return;
+    $("#bedrockCard").style.display = "";
+    $("#bedrock").innerHTML = r.servers.map(x=>x.error?`<div class="bad">${esc(x.error)}</div>`:`<div style="margin:4px 0"><span class="dot ${x.running?"on":"off"}"></span><b>${esc(x.name)}</b>
+      <span class="v">${esc(x.version||"?")}</span> ${x.behind?`<span class="pill acc">${esc(x.latest)} available</span>`:x.latest?`<span class="pill ok">current</span>`:""}</div>`).join("")
+      + `<div class="mut small">Read-only: update Bedrock servers in Crafty (back up first).</div>`;
+  }catch(e){}
+}
+async function compareSettings(name){
+  const tg = targets();
+  let r;
+  try{ r = await api(`/api/compare?folder=${encodeURIComponent(name)}&servers=${tg.join(",")}`); }
+  catch(e){ return alert(e.message); }
+  $("#dlgBody").innerHTML = `<h2 style="margin-top:0">${esc(name)} settings across servers</h2>
+    <div class="mut small">plugins/${esc(name)}/: ${esc(r.files.join(", ")||"no settings files")}. Only keys whose values differ are listed; secrets show as •••.</div>
+    ${r.diffs.length?`<div style="overflow-x:auto;max-height:60vh"><table><thead><tr><th>Setting</th>${r.servers.map(x=>`<th>${esc(x.name)}</th>`).join("")}</tr></thead><tbody>
+      ${r.diffs.map(d=>`<tr><td class="v small">${esc(d.file)}<br><b>${esc(d.key)}</b></td>${r.servers.map(x=>`<td class="v small">${d.values[x.id]===null||d.values[x.id]===undefined?`<span class="mut">—</span>`:esc(d.values[x.id])}</td>`).join("")}</tr>`).join("")}
+    </tbody></table></div>`:`<div class="ok" style="margin-top:8px">Same settings on every ticked server.</div>`}`;
+  if(!$("#dlg").open) $("#dlg").showModal();
 }
 async function pinUpdate(){
   const p = state.plan;
@@ -528,7 +598,7 @@ async function loadInstalled(){
     ${r.servers.filter(s=>s.error).map(s=>`<div class="bad small">${esc(srvName(s.id))}: ${esc(s.error)}</div>`).join("")}
     <div style="overflow-x:auto"><table><thead><tr><th>Add-on</th>${srvs.map(s=>`<th>${many?esc(s.name):"Version"}</th>`).join("")}<th>From</th><th></th></tr></thead><tbody>
     ${list.map((x,i)=>(many&&state.addons.onlyDiff&&!x.differs)?"":`<tr>
-      <td><b>${esc(x.name)}</b>${many&&x.differs?` <span class="pill warn" title="Not the same version everywhere">differs</span>`:""}${x.store?` <a class="small" href="${esc(x.store)}" target="_blank" rel="noopener">${esc(x.store_name||"page")} ↗</a>`:""}
+      <td><b>${esc(x.name)}</b>${many&&Object.keys(x.on).length>1?` <a href="#" class="small" onclick="compareSettings(${JSON.stringify(x.name).replace(/"/g,"&quot;")});return false">compare settings</a>`:""}${many&&x.differs?` <span class="pill warn" title="Not the same version everywhere">differs</span>`:""}${x.store?` <a class="small" href="${esc(x.store)}" target="_blank" rel="noopener">${esc(x.store_name||"page")} ↗</a>`:""}
         ${many?"":`<div class="mut small">${esc(Object.values(x.on)[0].file)}</div>`}</td>
       ${srvs.map(s=>`<td class="v ${many&&x.differs&&x.on[s.id]&&vkey(x.on[s.id].version)!==x.newest?"warn":""}" ${x.on[s.id]?`title="${esc(x.on[s.id].file)}${many&&x.differs&&vkey(x.on[s.id].version)!==x.newest?" — older than on another server":""}"`:""}>${x.on[s.id]?esc(x.on[s.id].version):`<span class="mut">—</span>`}</td>`).join("")}
       <td class="small">${x.source?esc(STORE_NAMES[x.source]||x.source):`<span class="mut">unknown</span>`}</td>
@@ -927,6 +997,10 @@ async function renderSettings(){
       LuckPerms is switched to a local database in the copy, and other plugins' database connections that have an on/off switch (VentureChat's chat log, CoreProtect's use-mysql) are switched off.
       A plugin that picks its database with a type setting (type: mysql) stops a rehearsal unless you allow it.</div>
   </div>
+  <div class="card"><h2>Rules</h2>
+    <label><input type="checkbox" id="reqreh" ${s.require_rehearsal?"checked":""}> Moving a server to another Minecraft version needs a passed rehearsal (from the last 14 days) first</label>
+  </div>
+  <div class="card"><h2>Accepted errors</h2><div id="acceptedList" class="small mut">Loading…</div></div>
   <div class="card"><h2>After a start</h2>
     <div class="row">Read the log again <input type="number" id="rchk" min="0" max="1440" value="${s.recheck_minutes}" style="width:80px"> minutes after a start <span class="mut small">(0 = off) for errors that only show once the server's been running</span></div>
     <div style="margin-top:6px"><label><input type="checkbox" id="pinurl" ${s.pin_update_url?"checked":""}> Point Crafty's Update button at each new build Craftsmith installs</label>
@@ -955,6 +1029,16 @@ async function renderSettings(){
       ${area("cache","Download cache",`jars kept for ${st.cache?st.cache.hours:24} h${st.cache&&st.cache.count?` (${st.cache.count} file${st.cache.count===1?"":"s"})`:""}`)}
       ${area("staging","Leftover downloads","from interrupted jobs")}</table>
   </div>`;
+  loadAccepted();
+}
+async function loadAccepted(){
+  try{
+    const r = await api("/api/accepted");
+    if(!$("#acceptedList")) return;
+    $("#acceptedList").innerHTML = r.accepted.length ? `<table>${r.accepted.map(x=>`<tr><td>${x.scope==="*"?"all servers":esc(srvName(x.scope))}</td><td><b>${esc(x.subject||x.key)}</b><div class="mut">by ${esc(x.who||"?")}, ${new Date(x.at*1000).toLocaleDateString()}</div></td>
+      <td style="text-align:right"><button onclick="acceptIssue('${x.scope}',${JSON.stringify(x.key).replace(/"/g,"&quot;")},'',true).then(loadAccepted)">Remove</button></td></tr>`).join("")}</table>`
+      : "None yet. Accept a harmless error from a job's log or a server's Last start card.";
+  }catch(e){}
 }
 async function saveSettings(){
   const bm = document.querySelector('input[name=bm]:checked');
@@ -963,7 +1047,7 @@ async function saveSettings(){
       warn_seconds:+$("#wsec").value, warn_message:$("#wmsg").value, warn_proxy_command:$("#wproxy").value,
       notify_jobs:$("#notify").checked, keep_rollbacks:+$("#krb").value, config_snapshot_mb:+$("#cmb").value,
       download_cache_hours:+$("#dlh").value, sandbox_server:$("#sbox").value, sandbox_skip:$("#sskip").value,
-      recheck_minutes:+$("#rchk").value, pin_update_url:$("#pinurl").checked});
+      recheck_minutes:+$("#rchk").value, pin_update_url:$("#pinurl").checked, require_rehearsal:$("#reqreh").checked});
     state.cfg = (await api("/api/settings")).settings;
   }catch(e){ return alert(e.message); }
   $("#saved").textContent = "Saved"; setTimeout(()=>{ if($("#saved")) $("#saved").textContent=""; }, 3000);
@@ -1140,6 +1224,7 @@ async function showJob(id){
   const r = j.result||{};
   const iss = (r.issues||[]);
   $("#dlgBody").innerHTML = `<h2 style="margin-top:0">${esc(j.kind)} · ${esc(j.server_name)} <span class="pill">${esc(j.status.replaceAll("_"," "))}</span></h2>
+    ${j.user?`<div class="mut small" style="margin:-6px 0 8px">started by ${esc(j.user)}</div>`:""}
     ${active(j)?bar(j)+`<div class="mut small" style="margin-bottom:8px">Estimated from the last backup's size and the last start's time.</div>`:""}
     <pre class="log">${esc(j.log||"…")}</pre>
     ${r.error?`<div class="bad">${esc(r.error)}</div>`:""}
@@ -1151,7 +1236,13 @@ async function showJob(id){
       ${(r.rehearsal.disconnected||[]).length?`<li class="mut">Database connection switched off in the copy: ${esc(r.rehearsal.disconnected.join(", "))}</li>`:""}
       ${(r.rehearsal.external_db||[]).length?`<li class="warn">Connected to the real database: ${esc(r.rehearsal.external_db.join(", "))}</li>`:""}</ul>`:""}
     ${r.recheck?`<div class="${(r.recheck.new_issues||[]).length?"bad":"ok"} small" style="margin:6px 0">Second log check (${new Date(r.recheck.time*1000).toLocaleTimeString()}): ${(r.recheck.new_issues||[]).length?r.recheck.new_issues.length+" new error(s) since the start":"no new errors"}</div>`:""}
-    ${iss.length?`<h3>Errors in the log after start</h3><ul class="msgs">${iss.map(i=>{const isNew=(r.new_issues||[]).some(x=>x.line===i.line);return `<li class="${isNew?"bad":"mut"}"><b>${esc(i.subject||i.kind)}</b> ${esc(i.cause||"")} ${isNew?"<span class='pill bad'>new</span>":"<span class='small'>(was there before)</span>"}</li>`}).join("")}</ul>`:""}`;
+    ${iss.length?`<h3>Errors in the log after start</h3><ul class="msgs">${iss.map(i=>{const isNew=(r.new_issues||[]).some(x=>x.line===i.line), acc=(r.accepted||[]).some(x=>x.line===i.line);
+      const scope = (r.rehearsal&&j.server_id)||j.server_id;
+      return `<li class="${isNew?"bad":"mut"}"><b>${esc(i.subject||i.kind)}</b> ${esc(i.cause||"")} ${isNew?"<span class='pill bad'>new</span> "+acceptLinks(scope,i):acc?"<span class='small'>(accepted)</span>":"<span class='small'>(was there before)</span>"}</li>`}).join("")}</ul>`:""}
+    ${r.perf&&r.perf.before?`<h3>Performance (spark, last minute)</h3><div class="small">${perfLine("Before",r.perf.before)}${r.perf.after?"<br>"+perfLine("10 min after",r.perf.after):"<br><span class='mut'>Measured again at the second log check.</span>"}
+      ${r.perf.regressed?`<div class="bad">Slower: ${esc(r.perf.regressed)}</div>`:r.perf.after?`<div class="ok">No slowdown.</div>`:""}</div>`:""}
+    ${j.kind==="rehearse"&&["done","done_with_errors"].includes(j.status)&&r.started?`<div class="row" style="margin-top:10px"><button class="pri" onclick="applyForReal(${j.id})">Apply for real on ${esc(j.server_name)}</button>
+      <span class="mut small">Runs the same change on the real server, with a Crafty backup first.</span></div>`:""}`;
   if(!$("#dlg").open) $("#dlg").showModal();
   const pre = $("#dlgBody pre"); pre.scrollTop = pre.scrollHeight;
   if(["queued","running"].includes(j.status)) jobTimer = setTimeout(()=>{ if($("#dlg").open) showJob(id); }, 2500);
@@ -1168,9 +1259,11 @@ async function readiness(){
     const r = await api(`/api/readiness?target=${encodeURIComponent(t)}`);
     $("#ready").innerHTML = r.servers.map(s=>{
       const b=(s.hard_blockers||[]).concat(s.blockers||[]);
-      return `<div style="margin:6px 0"><b>${esc(s.name)}</b> <span class="mut">${esc(s.mc||"")}</span> ${s.error?`<span class="bad">${esc(s.error)}</span>`:
+      const rh = s.rehearsal ? `<a href="#" onclick="showJob(${s.rehearsal.job});return false" class="pill ${s.rehearsal.status==="done"?"ok":["queued","running"].includes(s.rehearsal.status)?"acc":"bad"}">rehearsal ${esc(s.rehearsal.status.replaceAll("_"," "))}</a>` : "";
+      return `<div style="margin:6px 0"><b>${esc(s.name)}</b> <span class="mut">${esc(s.mc||"")}</span> ${rh} ${s.error?`<span class="bad">${esc(s.error)}</span>`:
         b.length?`<span class="pill bad">${b.length} blocker${b.length>1?"s":""}</span>${msgs(b,"bad")}`:`<span class="pill ok">ready</span>`}
         ${s.warnings&&s.warnings.length?`<span class="pill warn">${s.warnings.length} to check</span>`:""}</div>`;}).join("")
+      + ((state.cfg||{}).sandbox_server?`<div class="row" style="margin:8px 0"><button onclick="rehearseAll()">Rehearse all for ${esc(t)}</button></div>`:"")
       + (r.proxies||[]).map(x=>`<div style="margin:6px 0"><b>${esc(x.name)}</b> <span class="mut">proxy</span>
         ${x.blockers.length?`<span class="pill bad">${x.blockers.length} blocker${x.blockers.length>1?"s":""}</span>`:`<span class="pill ok">ready</span>`}
         <ul class="msgs small">${x.checks.map(c=>`<li class="${c.ok===false?"bad":c.ok?"ok":"warn"}">${esc(c.what)}${c.ok?` knows ${esc(t)}`:c.note?": "+esc(c.note):""}</li>`).join("")}</ul></div>`).join("");
@@ -1182,6 +1275,7 @@ async function readiness(){
   if(!s.crafty || s.crafty_ok===false) return;
   await loadServers();
   try{ state.cfg = (await api("/api/settings")).settings; }catch(e){ state.cfg = {}; }
+  loadBedrock();
   api("/api/mc-versions").then(r=>{ $("#readyTarget").innerHTML = r.paper.slice(0,12).map(v=>`<option>${esc(v)}</option>`).join(""); }).catch(()=>{});
   if(state.servers.length) select(state.servers[0].id);
 })();

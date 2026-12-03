@@ -2,7 +2,7 @@
 import datetime, json, os, re, threading, time, traceback, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import addons, config, crafty, dlcache, files, housekeeping, jobs, net, planner, settings, sources, store
+import addons, checks, config, crafty, dlcache, files, housekeeping, jobs, net, planner, settings, sources, store
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _plans = {}  # (sid, target) -> (time, plan)
@@ -109,7 +109,8 @@ def queue_add(sid, kind, request, summary):
         nid = int(store.kv_get("queue_seq", 0)) + 1
         store.kv_set("queue_seq", nid)
         item = {"id": nid, "server_id": sid, "server_name": server.get("server_name"), "kind": kind,
-                "request": request, "summary": [str(x)[:300] for x in (summary or [])][:60], "created": time.time()}
+                "request": request, "summary": [str(x)[:300] for x in (summary or [])][:60], "created": time.time(),
+                "user": getattr(jobs._who, "user", None)}
         q.append(item)
         store.kv_set("queue", q)
     return item
@@ -173,7 +174,10 @@ def queue_run(sid=None):
                 req = merge(its)
                 req["batch"] = [{"kind": it["kind"], "summary": it["summary"]} for it in its]
                 forget(s)
-                out.append({"id": s, "name": server.get("server_name"), "job": jobs.submit(server, "batch", req), "items": len(its)})
+                by = getattr(jobs._who, "user", None) or "the schedule"
+                who = sorted({it.get("user") for it in its if it.get("user")})
+                user = by + (f" (queued by {', '.join(who)})" if who and who != [by] else "")
+                out.append({"id": s, "name": server.get("server_name"), "job": jobs.submit(server, "batch", req, user), "items": len(its)})
                 started |= {it["id"] for it in its}
             except Exception as e:
                 out.append({"id": s, "name": its[0].get("server_name"), "error": str(e), "items": len(its)})
@@ -358,7 +362,17 @@ class H(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n) or b"{}") if n else {}
 
+    def _user(self):
+        """Who is asking: the Authentik username when the request came through the trusted proxy,
+        otherwise 'direct (<ip>)' (a header from anywhere else could be made up)."""
+        ip = self.client_address[0]
+        name = (self.headers.get("X-authentik-username") or "").strip()
+        if name and ip in config.TRUSTED_PROXIES:
+            return name[:64]
+        return f"direct ({ip})"
+
     def _route(self, method):
+        jobs.set_user(self._user())
         u = urllib.parse.urlparse(self.path)
         path = u.path.rstrip("/") or "/"
         a = {k: v[-1] for k, v in urllib.parse.parse_qs(u.query).items()}
@@ -431,7 +445,10 @@ class H(BaseHTTPRequestHandler):
                         proxies.append({"id": p["id"], "name": p["name"], "checks": checks,
                                         "blockers": [f"{c['what']}: {c['note']}" for c in checks if c["ok"] is False]})
                         continue
+                    reh = next((j for j in store.jobs(p["id"], limit=200) if j["kind"] == "rehearse"
+                                and (j.get("request") or {}).get("target") == target), None)
                     rows.append({"id": p["id"], "name": p["name"], "mc": (p.get("jar") or {}).get("mc"),
+                                 "rehearsal": {"job": reh["id"], "status": reh["status"], "finished": reh.get("finished")} if reh else None,
                                  "blockers": p.get("blockers", []), "hard_blockers": p.get("hard_blockers", []),
                                  "warnings": p.get("warnings", []), "updates": (p.get("counts") or {}).get("update", 0)})
                 except Exception as e:
@@ -547,6 +564,55 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, j)
         if method == "GET" and path == "/api/jobs":
             return self._send(200, {"jobs": store.jobs(limit=50)})
+
+        if path == "/api/accepted":
+            if method == "POST":
+                b = self._body()
+                scope = b.get("scope") or "*"
+                if scope != "*" and not re.fullmatch(r"[a-z0-9-]+", scope):
+                    raise ValueError("bad scope")
+                if not b.get("key"):
+                    raise ValueError("key is required")
+                if b.get("remove"):
+                    store.unaccept(scope, b["key"])
+                else:
+                    store.accept(scope, b["key"], (b.get("subject") or "")[:300], getattr(jobs._who, "user", None))
+            return self._send(200, {"accepted": store.accepted()})
+        if method == "POST" and path == "/api/rehearse-all":
+            target = (self._body() or {}).get("target")
+            if not target:
+                raise ValueError("target is required")
+            box = settings.get().get("sandbox_server")
+            if not box:
+                raise ValueError("set a sandbox server in Settings first")
+            out = []
+            for s in planner.list_servers():
+                if s["server_id"] == box:
+                    continue
+                try:
+                    p = cached_plan(s["server_id"], target, refresh=True)
+                    if p.get("kind") in sources.PROXIES or p.get("error"):
+                        continue
+                    if p.get("hard_blockers"):
+                        out.append({"id": s["server_id"], "name": s.get("server_name"), "error": "; ".join(p["hard_blockers"])})
+                        continue
+                    req = {"target": target, "server_build": bool(p.get("server_update")), "force": True,
+                           "plugins": [x["file"] for x in p["plugins"] if x.get("status") == "update"]}
+                    out.append({"id": s["server_id"], "name": s.get("server_name"), "job": jobs.submit(s, "rehearse", req)})
+                except Exception as e:
+                    out.append({"id": s["server_id"], "name": s.get("server_name"), "error": str(e)})
+            return self._send(200, {"target": target, "started": out})
+        if method == "GET" and path == "/api/checks/forwarding":
+            return self._send(200, {"servers": checks.forwarding()})
+        if method == "GET" and path == "/api/bedrock":
+            return self._send(200, {"servers": checks.bedrock()})
+        if method == "GET" and path == "/api/compare":
+            ids = _ids(a.get("servers"))
+            srv = []
+            for i in ids:
+                s = get_server(i)
+                srv.append((i, s.get("server_name"), planner.server_dir(s)))
+            return self._send(200, checks.compare(a.get("folder") or "", srv))
 
         m = re.fullmatch(r"/api/servers/([a-z0-9-]+)(?:/([a-z-]+))?", path)
         if not m:

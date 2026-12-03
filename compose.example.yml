@@ -17,6 +17,7 @@ services:
       - ALLOW_PRERELEASE=${ALLOW_PRERELEASE:-false}
       - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL:-}
       - GITHUB_TOKEN=${GITHUB_TOKEN:-}
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}  # e.g. your Traefik host's IP, to record Authentik usernames
     volumes:
       - ${DATA_PATH:-./data}:/data
       # Mount Crafty's servers folder at the SAME path Crafty uses inside its container,

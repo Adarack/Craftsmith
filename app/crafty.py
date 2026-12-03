@@ -1,5 +1,5 @@
 """Crafty Controller 4 API client (v2 API)."""
-import json, os, time, zipfile
+import json, os, random, shutil, time, zipfile
 
 import config, net, settings
 
@@ -237,6 +237,13 @@ def run_backup(sid, log=print, progress=None):
                           "can't tell when the backup has finished. Mount Crafty's backups folder there (read-only)")
     before = {str(f) for f in backup_files(sid, bid)}
     expected = _expected_size(sid, conf, before)
+    try:
+        free = shutil.disk_usage(loc).free
+    except OSError:
+        free = None
+    if expected and free is not None and expected * 1.1 > free:
+        raise CraftyError(f"not enough room for the backup: it should be about {expected / 2**30:.1f} GB and "
+                          f"the backup disk has {free / 2**30:.1f} GB free")
     # Crafty keeps a config's last status ("Failed" + message) until its next failure, so only a
     # status that changed after this backup started counts
     stale = backup_status(sid, bid)
@@ -265,8 +272,30 @@ def run_backup(sid, log=print, progress=None):
             progress(min(0.98, size / expected))
         if stable >= 1 and _zip_complete(path):
             log(f"Backup done: {os.path.basename(path)} ({size / 1048576:.0f} MB)")
+            log(verify_zip(path))
             return bid, os.path.basename(path)
     raise CraftyError(f"backup did not finish within {config.BACKUP_TIMEOUT}s")
+
+
+def verify_zip(path, sample=25, max_member=64 * 2**20):
+    """Check a finished backup can be read back: the file list, then a CRC check of every level.dat and
+    of a random sample of other files. Raises CraftyError when something doesn't read back."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            infos = [i for i in z.infolist() if not i.is_dir()]
+            if not infos:
+                raise CraftyError(f"the backup {os.path.basename(path)} is empty")
+            levels = [i for i in infos if i.filename.endswith("level.dat")]
+            pool = [i for i in infos if i.file_size <= max_member and i not in levels]
+            picks = levels + random.sample(pool, min(sample, len(pool)))
+            for i in picks:
+                with z.open(i) as f:  # reading to the end checks the CRC
+                    while f.read(1 << 20):
+                        pass
+    except (zipfile.BadZipFile, OSError, RuntimeError, zipfile.LargeZipFile) as e:
+        raise CraftyError(f"the backup {os.path.basename(path)} doesn't read back: {e}") from None
+    world = f"{len(levels)} level.dat" if levels else "no level.dat (no world in it?)"
+    return f"Backup checked: {len(infos)} files listed, {world} and {len(picks) - len(levels)} other files read back OK"
 
 
 def wait_running(sid, want, timeout, log=print, tick=None):

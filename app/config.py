@@ -42,6 +42,9 @@ CHECK_INTERVAL_HOURS = _int("CHECK_INTERVAL_HOURS", 12)
 ALLOW_PRERELEASE = _bool("ALLOW_PRERELEASE", False)  # beta/alpha plugin builds, MC pre/rc
 KEEP_ROLLBACKS = _int("KEEP_ROLLBACKS", 5)
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")  # optional, raises the GitHub API rate limit
+# The reverse proxy's address(es), comma-separated: only requests from there are trusted to say who
+# the user is (X-authentik-username from forward-auth). Anyone else is recorded by IP.
+TRUSTED_PROXIES = {x.strip() for x in (os.environ.get("TRUSTED_PROXIES") or "").split(",") if x.strip()}
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")  # optional update summary
 
 

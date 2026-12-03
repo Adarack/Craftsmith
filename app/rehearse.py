@@ -311,7 +311,8 @@ def run(jid, server, req, log, apply_fn, progress_cls, stop_fn):
 
     # the change itself, on the sandbox: no backup, always started so the log can be read
     sub = dict(req)
-    sub.update({"backup": False, "start_after": True, "restart": True, "_progress": (45, 50)})
+    sub.update({"backup": False, "start_after": True, "restart": True, "_progress": (45, 50),
+                "_accept_sid": server["server_id"]})
     res = apply_fn(jid, box, sub, log)
 
     prog.set("stop", 0)

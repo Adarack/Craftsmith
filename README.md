@@ -116,6 +116,31 @@ don't support yet. The world gets upgraded on the first start and can't be downg
 - **Reads the log again later.** Some minutes after a start (10 by default), Craftsmith reads the log again
   for errors that only show once the server has been running. A job with new ones is marked "done with
   errors" and reported to Discord.
+- **Records who did what.** Each job stores who started it: the Authentik username when the request came
+  through your reverse proxy (set `TRUSTED_PROXIES` to its address), otherwise "direct (IP)". Queued
+  jobs keep who queued them. Shown in History, the job log and Discord.
+- **Lets you accept harmless errors.** Accept an error from a job's log or a server's *Last start* card,
+  for that server or all servers. It then no longer marks a job "done with errors" or fails a
+  rehearsal. Settings lists what's accepted.
+- **Turns a rehearsal into the real thing.** A finished rehearsal has *Apply for real*, which runs the
+  same change on the real server with a backup first. Settings can require a passed rehearsal from the
+  last 14 days before any Minecraft version change, and *Rehearse all* in *Upgrade readiness* queues
+  one rehearsal per server for a target version, each showing its result next to the server.
+- **Checks proxy forwarding.** It checks that every backend either checks accounts itself or only
+  accepts players through Velocity's modern forwarding with the proxy's secret. A backend in offline
+  mode without forwarding, which anyone can join under any name, is a problem. So are a mismatched
+  secret, mismatched online-mode settings and a short secret.
+- **Measures performance.** Before a running server is stopped for a change, Craftsmith asks spark
+  (bundled with Paper) for TPS and tick times, then asks again at the second log check. A clear
+  slowdown marks the job.
+- **Checks backups.** Before a backup, it checks the backup disk has room for it (from the last
+  backup's size). After it, it reads the zip back: the file list, every level.dat and a random sample
+  of files.
+- **Shows Bedrock servers.** Bedrock Dedicated Servers in Crafty are listed with the version they run
+  and Mojang's newest. Updating them stays in Crafty.
+- **Compares settings across servers.** On the Add-ons tab with several servers ticked, *compare
+  settings* lists the keys in a plugin's settings files whose values differ between servers, with
+  passwords and tokens masked.
 - **Holds, disables and controls servers.** You can hold a plugin at its current version, disable a
   plugin by moving it out of `plugins/` so it can be re-enabled later, and start, stop, restart or back
   up the server through Crafty.
@@ -167,6 +192,7 @@ There's no login in the app. Put it behind your reverse proxy's authentication.
 | `BACKUP_TIMEOUT`, `STOP_TIMEOUT`, `START_TIMEOUT` | `3600`, `300`, `600` | Seconds |
 | `DISCORD_WEBHOOK_URL` | | Post new updates here |
 | `GITHUB_TOKEN` | | Raises the GitHub API rate limit for GitHub-sourced plugins |
+| `TRUSTED_PROXIES` | | Reverse proxy address(es); only their `X-authentik-username` is trusted for job records |
 | `PORT`, `DATA_DIR` | `8585`, `/data` | |
 
 ## Notes
