@@ -955,6 +955,46 @@ class TestTurnedOff(unittest.TestCase):
         self.assertFalse([i for i in r["issues"] if i["kind"] == "turned_off"])
 
 
+
+class TestPluginLog(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(dir=TMP)
+        os.makedirs(os.path.join(self.dir, "logs"))
+        with open(os.path.join(self.dir, "logs", "latest.log"), "w") as f:
+            f.write(TestTurnedOff.LOG + """[07:53:03] [ServerMain/INFO]: [PluginInitializerManager] Bukkit plugins (3):
+ - CoreProtect (24.1), Other (1.0), Broken (2)
+[09:00:00] [Server thread/ERROR]: Could not pass event to Other
+java.lang.NullPointerException: boom
+	at net.coreprotect.api.Lookup.run(Lookup.java:10)
+[09:00:01] [Server thread/INFO]: [CoreProtectX] something else entirely
+""")
+        import gzip as gz
+        with gz.open(os.path.join(self.dir, "logs", "2026-12-01-1.log.gz"), "wt") as f:
+            f.write("[06:00:00] [Server thread/INFO]: [CoreProtect] Enabling CoreProtect v24.0\n")
+        os.utime(os.path.join(self.dir, "logs", "2026-12-01-1.log.gz"), (1, 1))
+
+    def test_entries_for_one_plugin(self):
+        desc = {"name": "CoreProtect", "main": "net.coreprotect.CoreProtect"}
+        r = inventory.plugin_log(self.dir, desc, "CoreProtect-CE-24.1.jar")
+        firsts = [e["lines"][0] for e in r["files"][-1]["entries"]]
+        self.assertTrue(any("not supported" in l for l in firsts))
+        self.assertTrue(any("Could not pass event" in l for l in firsts))  # via its package in the stack trace
+        trace = next(e for e in r["files"][-1]["entries"] if "Could not pass" in e["lines"][0])
+        self.assertEqual(trace["level"], "ERROR")
+        self.assertEqual(len(trace["lines"]), 3)
+        self.assertFalse(any("PluginInitializerManager" in l or "CoreProtectX" in l for l in firsts))
+        self.assertEqual([f["name"] for f in r["files"]], ["latest.log"])
+
+    def test_older_logs_and_limit(self):
+        desc = {"name": "CoreProtect", "main": "net.coreprotect.CoreProtect"}
+        r = inventory.plugin_log(self.dir, desc, None, logs=5)
+        self.assertEqual([f["name"] for f in r["files"]], ["2026-12-01-1.log.gz", "latest.log"])
+        r = inventory.plugin_log(self.dir, desc, None, logs=5, limit=2)
+        self.assertTrue(r["cut"])
+        self.assertEqual(r["total"], 2)
+        self.assertEqual(r["files"][0]["entries"], [])  # the oldest went first
+
+
 class TestPreReleaseOnly(unittest.TestCase):
     """A project that only ever publishes betas/snapshots is offered rather than nothing."""
 

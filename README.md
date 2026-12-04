@@ -51,6 +51,9 @@ don't support yet. The world gets upgraded on the first start and can't be downg
 - **Finds broken things.** It reads the last start's log for plugins that failed to load or enable and
   their root cause, plugins that switched themselves off while the server was starting (with the reason
   they gave, even when they only logged it as INFO), and duplicate plugin jars.
+- **Shows one plugin's log.** *log* on a plugin's row lists every log entry about it: lines it tagged
+  with its name, other plugins' lines that name it, and stack traces that run through its code. From the
+  last start or the last 5 or 20 log files, optionally only warnings and errors.
 - **Installs and removes add-ons.** The *Add-ons* tab searches Modrinth, Hangar and SpigotMC (one source
   or all), or takes a pasted store link (Modrinth, Hangar, SpigotMC, GitHub, GeyserMC, luckperms.net) and
   finds that project. Each result shows whether it supports the server's Minecraft version (or proxy)

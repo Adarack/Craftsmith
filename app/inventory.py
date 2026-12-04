@@ -1,5 +1,5 @@
 """What is installed on a server: its jar, its plugins, and what its last start logged."""
-import json, os, re, zipfile
+import gzip, json, os, re, zipfile
 
 import config, net, sources
 
@@ -72,6 +72,7 @@ def read_descriptor(path):
                         j = json.loads(text)
                         deps = j.get("dependencies") or []
                         return {"name": j.get("name") or j.get("id"), "id": j.get("id"), "version": str(j.get("version", "")),
+                                "main": str(j.get("main") or ""),
                                 "descriptor": d, "website": str(j.get("url") or ""), "depend": [x["id"] for x in deps if not x.get("optional")],
                                 "softdepend": [x["id"] for x in deps if x.get("optional")]}
                     y = _yaml_top(text)
@@ -79,6 +80,7 @@ def read_descriptor(path):
                     if d == "paper-plugin.yml":
                         dep, soft = _paper_deps(text)
                     return {"name": str(y.get("name") or ""), "version": str(y.get("version") or ""), "descriptor": d,
+                            "main": str(y.get("main") or ""),
                             "website": str(y.get("website") or ""),
                             "depend": dep if isinstance(dep, list) else [dep],
                             "softdepend": soft if isinstance(soft, list) else [soft]}
@@ -273,6 +275,86 @@ def log_health(server_dir, since=None, lines=None):
     for i in res["issues"]:
         i["key"] = issue_key(i)
     return res
+
+
+# ---------------------------------------------------------------- one plugin's lines in the logs
+
+LOG_TS = re.compile(r"^\[\d\d:\d\d:\d\d")
+LOG_LEVEL = re.compile(r"[/ \[](ERROR|WARN|INFO|DEBUG)\]")
+
+
+def _log_files(server_dir, logs):
+    """latest.log plus up to logs-1 older rotated logs, oldest first: [(name, lines)]."""
+    d = os.path.join(server_dir or "", "logs")
+    try:
+        rotated = sorted((f for f in os.listdir(d) if f.endswith((".log.gz", ".log")) and f != "latest.log"),
+                         key=lambda f: os.path.getmtime(os.path.join(d, f)))
+    except OSError:
+        return []
+    out = []
+    for f in rotated[-max(0, logs - 1):] if logs > 1 else []:
+        try:
+            op = gzip.open if f.endswith(".gz") else open
+            with op(os.path.join(d, f), "rt", encoding="utf-8", errors="replace") as fh:
+                out.append((f, fh.read().splitlines()[-20000:]))
+        except (OSError, EOFError):
+            continue
+    if os.path.isfile(os.path.join(d, "latest.log")):
+        with open(os.path.join(d, "latest.log"), encoding="utf-8", errors="replace") as fh:
+            out.append(("latest.log", fh.read().splitlines()[-20000:]))
+    return out
+
+
+def plugin_matcher(desc, file=None):
+    """A test for one log line: does it mention this plugin? By its [tag], its name or id as a word,
+    its jar file, or its code's package (stack traces)."""
+    words = {w for w in ((desc or {}).get("name"), (desc or {}).get("id")) if w}
+    if file:
+        words.add(os.path.splitext(os.path.basename(file))[0])
+    pats = [re.escape(w) for w in sorted(words, key=len, reverse=True)]
+    main = (desc or {}).get("main") or ""
+    pkg = main.rsplit(".", 1)[0] if "." in main else ""
+    if pkg.count(".") >= 1:  # "com.example.plugin", not a bare "plugin"
+        pats.append(re.escape(pkg) + r"[.$/]")
+        pats.append(re.escape(pkg.replace(".", "/")) + "/")
+    if not pats:
+        return lambda line: False
+    rx = re.compile(r"(?<![\w-])(?:" + "|".join(pats) + r")(?![\w-])", re.I)
+    return lambda line: bool(rx.search(line))
+
+
+def plugin_log(server_dir, desc, file=None, logs=1, limit=2000):
+    """The log entries that mention one plugin. An entry is a timestamped line plus the lines that
+    follow it without a timestamp (stack traces), shown whole when any of its lines matches.
+    Returns {"files": [{"name", "entries": [{"level", "lines"}]}], "total", "cut"}."""
+    hit = plugin_matcher(desc, file)
+    res, total = [], 0
+    for name, lines in _log_files(server_dir, logs):
+        entries, cur = [], None
+        for line in lines:
+            if LOG_TS.match(line) or cur is None:
+                if cur and cur["hit"]:
+                    entries.append(cur)
+                lv = LOG_LEVEL.search(line[:60])
+                # Paper's startup list of every plugin would match them all
+                skip = "[PluginInitializerManager]" in line
+                cur = {"level": lv.group(1) if lv else "", "lines": [line], "hit": not skip and hit(line), "skip": skip}
+            else:
+                cur["lines"].append(line)
+                cur["hit"] = cur["hit"] or (not cur["skip"] and hit(line))
+        if cur and cur["hit"]:
+            entries.append(cur)
+        for e in entries:
+            del e["hit"], e["skip"]
+        total += len(entries)
+        res.append({"name": name, "entries": entries})
+    cut = total > limit
+    while total > limit:  # drop the oldest
+        f = next(f for f in res if f["entries"])
+        drop = min(len(f["entries"]), total - limit)
+        del f["entries"][:drop]
+        total -= drop
+    return {"files": res, "total": total, "cut": cut}
 
 
 # ---------------------------------------------------------------- PlaceholderAPI add-ons ("expansions")

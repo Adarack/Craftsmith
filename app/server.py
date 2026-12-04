@@ -2,7 +2,7 @@
 import datetime, json, os, re, threading, time, traceback, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import addons, checks, config, crafty, dlcache, files, housekeeping, jobs, net, planner, settings, sources, store
+import addons, checks, config, crafty, dlcache, files, housekeeping, inventory, jobs, net, planner, settings, sources, store
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _plans = {}  # (sid, target) -> (time, plan)
@@ -623,6 +623,19 @@ class H(BaseHTTPRequestHandler):
             if a.get("refresh") == "1":
                 net.fresh()  # Refresh is a check for updates: ask the sources again
             return self._send(200, cached_plan(sid, a.get("target") or None, refresh=a.get("refresh") == "1"))
+        if method == "GET" and sub == "plugin-log":
+            sdir = planner.server_dir(get_server(sid))
+            fname = os.path.basename(a.get("file") or "")
+            jar = os.path.join(sdir, "plugins", fname)
+            if not fname.lower().endswith(".jar") or not os.path.isfile(jar):
+                raise ValueError("no such plugin file")
+            try:
+                logs = max(1, min(30, int(a.get("logs") or 1)))
+            except ValueError:
+                logs = 1
+            desc = inventory.read_descriptor(jar) or {}
+            r = inventory.plugin_log(sdir, desc, fname, logs)
+            return self._send(200, dict(r, plugin=desc.get("name") or fname, file=fname))
         if method == "GET" and sub in ("files", "file", "file-history"):
             server = get_server(sid)
             if sub == "files":

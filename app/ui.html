@@ -46,6 +46,7 @@ ul.msgs{margin:6px 0;padding-left:18px}
 ul.msgs li{margin:2px 0}
 .bad{color:var(--bad)} .warn{color:var(--warn)} .ok{color:var(--ok)}
 a{color:var(--acc);text-decoration:none} a:hover{text-decoration:underline}
+pre.log .e{color:var(--bad)} pre.log .w{color:var(--warn)} pre.log .f{color:var(--mut);display:block;margin-top:6px;font-weight:600}
 pre.log{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;max-height:420px;overflow:auto;font-size:12px;white-space:pre-wrap}
 dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--fg);padding:18px;max-width:760px;width:92vw}
 dialog::backdrop{background:#0007}
@@ -276,7 +277,8 @@ function render(){
           ${x.replacement?`<div class="small">official: ${esc(x.replacement.filename)}${x.replacement.version!==c.version?" ("+esc(x.replacement.version)+")":""}</div>`:""}
           ${c.compat==="unknown"&&c.version?`<div class="mut small">MC support not declared${c.note?": "+esc(c.note):""}</div>`:""}</td>
         <td class="small" style="white-space:nowrap">${verPicker(x,i,p,proxy)}</td>
-        <td class="small" style="white-space:nowrap"><a href="#" onclick="hold('${esc(x.name)}',${!held});return false">${held?"unhold":"hold"}</a> ·
+        <td class="small" style="white-space:nowrap"><a href="#" onclick="pluginLog('${esc(x.file)}');return false" title="Every log line about ${esc(x.name)}">log</a> ·
+          <a href="#" onclick="hold('${esc(x.name)}',${!held});return false">${held?"unhold":"hold"}</a> ·
           <a href="#" class="bad" onclick="disable('${esc(x.file)}');return false">disable</a></td></tr>`;}).join("")}
     </tbody></table>
     <div class="applybar row">
@@ -951,6 +953,45 @@ function showNews(i){
   $("#dlg").showModal();
 }
 
+// ---------------------------------------------------------------- one plugin's log lines
+async function pluginLog(file, logs, problems){
+  const p = state.plan;
+  logs = logs || (state.plog && state.plog.file===file ? state.plog.logs : 1);
+  problems = problems===undefined ? (state.plog && state.plog.file===file ? state.plog.problems : false) : problems;
+  state.plog = {file, logs, problems};
+  const x = (p.plugins||[]).find(y=>y.file===file) || {name:file};
+  const head = `<h2 style="margin-top:0">Log: ${esc(x.name)}</h2>
+    <div class="row small" style="gap:12px;flex-wrap:wrap">
+      <label>From <select onchange="pluginLog('${esc(file)}', +this.value)">
+        ${[[1,"the last start (latest.log)"],[5,"the last 5 log files"],[20,"the last 20 log files"]].map(([n,l])=>`<option value="${n}" ${n===logs?"selected":""}>${l}</option>`).join("")}
+      </select></label>
+      <label><input type="checkbox" ${problems?"checked":""} onchange="pluginLog('${esc(file)}', ${logs}, this.checked)"> Only warnings and errors</label>
+      <a href="#" onclick="pluginLog('${esc(file)}');return false">reload</a>
+    </div>`;
+  $("#dlgBody").innerHTML = head + `<div class="mut" style="margin-top:10px">Reading the log…</div>`;
+  $("#dlg").style.maxWidth = "1200px";
+  if(!$("#dlg").open) $("#dlg").showModal();
+  let r;
+  try{ r = await api(`/api/servers/${p.id}/plugin-log?${new URLSearchParams({file, logs})}`); }
+  catch(e){ $("#dlgBody").innerHTML = head + `<div class="bad" style="margin-top:10px">${esc(e.message)}</div>`; return; }
+  if(!state.plog || state.plog.file!==file || state.plog.logs!==logs) return;  // a newer request took over
+  const keep = e => !problems || e.level==="ERROR" || e.level==="WARN";
+  let shown = 0;
+  const body = r.files.map(f=>{
+    const es = f.entries.filter(keep); shown += es.length;
+    if(!es.length) return "";
+    return `<span class="f">${esc(f.name)}</span>` + es.map(e=>{
+      const cls = e.level==="ERROR" ? "e" : e.level==="WARN" ? "w" : "";
+      const t = esc(e.lines.join("\n"));
+      return cls ? `<span class="${cls}">${t}</span>` : t;
+    }).join("\n");
+  }).join("\n");
+  $("#dlgBody").innerHTML = head + `<div class="mut small" style="margin:8px 0">${shown} entr${shown===1?"y":"ies"}
+      ${r.cut?" (the oldest were left out)":""} · lines tagged [${esc(r.plugin)}], lines naming it, and stack traces through its code</div>
+    ${shown?`<pre class="log" style="max-height:60vh">${body}</pre>`:`<div class="empty">Nothing about ${esc(r.plugin)} in ${logs===1?"the last start":"these logs"}${problems?" at WARN or ERROR":""}.</div>`}`;
+  const pre = $("#dlgBody pre.log"); if(pre) pre.scrollTop = pre.scrollHeight;
+}
+
 // ---------------------------------------------------------------- Settings tab
 async function renderSettings(){
   $("#detail").innerHTML = `<div class="card empty">Loading settings…</div>`;
@@ -1253,7 +1294,7 @@ async function showJob(id){
     [6000, 20000].forEach(t => setTimeout(loadServers, t));
   }
 }
-function closeDlg(){ clearTimeout(jobTimer); $("#dlg").close(); if(state.plan) select(state.plan.id); }
+function closeDlg(){ clearTimeout(jobTimer); $("#dlg").close(); $("#dlg").style.maxWidth = ""; state.plog = null; if(state.plan) select(state.plan.id); }
 async function readiness(){
   const t = $("#readyTarget").value; $("#ready").textContent = "Checking every server…";
   try{
