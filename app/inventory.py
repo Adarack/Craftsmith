@@ -190,6 +190,9 @@ LOG_PATTERNS = [
 DONE = re.compile(r"\]: Done \(([\d.,]+)s\)!|\bDone \(([\d.,]+)s\)!")
 # any other ERROR line: Paper's "[12:00:00] [Server thread/ERROR]: [Plugin] msg" or a console "[12:00:00 ERROR]: msg"
 ERROR_LINE = re.compile(r"(?:/| )ERROR\]:\s*(?:\[([^\]]+)\]\s*)?(.*)$")
+# a plugin's own console line ("[12:00:00] [Server thread/INFO]: [CoreProtect] Minecraft 26.3 is not supported.")
+PLUGIN_LINE = re.compile(r"\]:\s*\[([^\]]+)\]\s*(.*)$")
+DISABLING = re.compile(r"^Disabling (\S+) v")
 
 
 def issue_key(i):
@@ -212,7 +215,19 @@ def log_health(server_dir, since=None, lines=None):
             lines = f.read().splitlines()[-20000:]
     else:
         res["exists"] = True
+    said = {}       # plugin tag -> its last few console lines before "Done", for the reason it turned off
+    turned_off = {}  # plugin name -> (tag, the disabling line), for plugins that switched off during startup
     for line in lines:
+        if not res["started"]:
+            pm = PLUGIN_LINE.search(line)
+            if pm:
+                tag, msg = pm.group(1), pm.group(2).strip()
+                dm = DISABLING.match(msg)
+                if dm:
+                    turned_off.setdefault(dm.group(1), (tag, line.strip()[:400], list(said.get(tag, []))))
+                else:
+                    said.setdefault(tag, []).append(msg)
+                    del said[tag][:-3]
         m = DONE.search(line)
         if m:
             res["started"] = True
@@ -244,6 +259,17 @@ def log_health(server_dir, since=None, lines=None):
             # otherwise the exception line right after the failure
             elif "cause" not in last and not line.startswith(("[", " ", "\t")) and re.match(r"^[\w.$]+(Exception|Error)\b", line):
                 last["cause"] = line.strip()[:300]
+    # A plugin that disabled itself before the server finished starting, without an ERROR line (e.g.
+    # CoreProtect: "Minecraft 26.3 is not supported ... unable to start", all at INFO). Only once the
+    # server is up: a crash or stop during startup disables everything, and that is reported anyway.
+    if res["started"] and turned_off:
+        reported = {(i.get("subject") or "").split(":")[0].strip().lower() for i in res["issues"]}
+        for name, (tag, line, before) in turned_off.items():
+            if name.lower() in reported or tag.lower() in reported:
+                continue
+            why = [x for x in before if not re.match(r"(Loading|Enabling) ", x)]
+            res["issues"].append({"kind": "turned_off", "subject": name, "line": line,
+                                  "cause": " ".join(why)[:300] or "it switched itself off while the server was starting"})
     for i in res["issues"]:
         i["key"] = issue_key(i)
     return res

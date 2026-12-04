@@ -49,7 +49,8 @@ don't support yet. The world gets upgraded on the first start and can't be downg
   job changed the Minecraft version, Craftsmith warns that rolling back files can't undo the world
   upgrade.
 - **Finds broken things.** It reads the last start's log for plugins that failed to load or enable and
-  their root cause, and finds duplicate plugin jars.
+  their root cause, plugins that switched themselves off while the server was starting (with the reason
+  they gave, even when they only logged it as INFO), and duplicate plugin jars.
 - **Installs and removes add-ons.** The *Add-ons* tab searches Modrinth, Hangar and SpigotMC (one source
   or all), or takes a pasted store link (Modrinth, Hangar, SpigotMC, GitHub, GeyserMC, luckperms.net) and
   finds that project. Each result shows whether it supports the server's Minecraft version (or proxy)

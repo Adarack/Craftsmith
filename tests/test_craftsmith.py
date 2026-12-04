@@ -924,6 +924,37 @@ class TestForwarding(unittest.TestCase):
 
 
 
+
+class TestTurnedOff(unittest.TestCase):
+    """A plugin that switches itself off during startup without an ERROR line is still reported."""
+    LOG = """[07:53:34] [Server thread/INFO]: [CoreProtect] Loading server plugin CoreProtect v24.1
+[07:53:48] [Server thread/INFO]: [CoreProtect] Enabling CoreProtect v24.1
+[07:53:48] [Server thread/INFO]: [CoreProtect] Minecraft 26.3 is not supported.
+[07:53:48] [Server thread/INFO]: [CoreProtect] CoreProtect Community Edition was unable to start.
+[07:53:48] [Server thread/INFO]: [CoreProtect] Disabling CoreProtect v24.1
+[07:53:48] [Server thread/INFO]: [CoreProtect] Success! Disabled CoreProtect v24.1
+[07:53:53] [Server thread/INFO]: [Other] Enabling Other v1.0
+[07:53:53] [Server thread/ERROR]: Error occurred while enabling Broken v2 (Is it up to date?)
+[07:53:53] [Server thread/INFO]: [Broken] Disabling Broken v2
+[07:54:00] [Server thread/INFO]: Done (25.0s)! For help, type "help"
+[08:10:00] [Server thread/INFO]: Stopping server
+[08:10:00] [Server thread/INFO]: [Other] Disabling Other v1.0
+"""
+
+    def test_reports_self_disabled_plugin_with_reason(self):
+        r = inventory.log_health(None, lines=self.LOG.splitlines())
+        off = [i for i in r["issues"] if i["kind"] == "turned_off"]
+        self.assertEqual([i["subject"] for i in off], ["CoreProtect"])  # not Broken (already reported), not Other (shutdown)
+        self.assertEqual(off[0]["cause"], "Minecraft 26.3 is not supported. CoreProtect Community Edition was unable to start.")
+        self.assertEqual(off[0]["key"], "turned_off|coreprotect")
+
+    def test_not_while_starting_or_after_a_failed_start(self):
+        lines = self.LOG.splitlines()
+        cut = next(n for n, l in enumerate(lines) if "Done (" in l)
+        r = inventory.log_health(None, lines=lines[:cut])
+        self.assertFalse([i for i in r["issues"] if i["kind"] == "turned_off"])
+
+
 class TestPreReleaseOnly(unittest.TestCase):
     """A project that only ever publishes betas/snapshots is offered rather than nothing."""
 
