@@ -187,7 +187,7 @@ There's no login in the app. Put it behind your reverse proxy's authentication.
 | `CRAFTY_VERIFY_TLS` | `false` | Crafty uses a self-signed certificate by default |
 | `CRAFTY_BACKUP_NAME` | | Which Crafty backup to run (default: Crafty's default backup) |
 | `CHECK_INTERVAL_HOURS` | `12` | Background check |
-| `ALLOW_PRERELEASE` | `false` | Offer beta/alpha plugins and Minecraft pre-releases. A plugin that is already a beta keeps getting betas either way |
+| `ALLOW_PRERELEASE` | `false` | Offer beta/alpha plugins and Minecraft pre-releases. A plugin that is already a beta keeps getting betas either way, and an add-on whose project publishes only pre-releases is still offered (marked as such) and keeps following that channel |
 | `KEEP_ROLLBACKS` | `5` | Rollback sets kept per server |
 | `BACKUP_TIMEOUT`, `STOP_TIMEOUT`, `START_TIMEOUT` | `3600`, `300`, `600` | Seconds |
 | `DISCORD_WEBHOOK_URL` | | Post new updates here |

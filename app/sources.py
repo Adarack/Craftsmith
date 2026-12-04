@@ -188,11 +188,12 @@ def modrinth_latest(ref, kind, mc=None, current_id=None):
     return _modrinth_info(pid, v) if v else None
 
 
-def modrinth_versions(ref, kind, mc=None, current_id=None, n=5):
-    """The newest n versions for this loader, whatever Minecraft versions they declare."""
+def modrinth_versions(ref, kind, mc=None, current_id=None, n=5, pre=False):
+    """The newest n versions for this loader, whatever Minecraft versions they declare.
+    pre: include beta/alpha builds too (for projects that publish nothing else)."""
     pid, channel = split_channel(ref)
     vs = net.get_json(f"{MODRINTH}/project/{pid}/version?" + net.qs(loaders=LOADERS.get(kind, LOADERS["paper"])), TTL) or []
-    allowed = _modrinth_allowed(modrinth_version(current_id) if current_id else None, channel)
+    allowed = 2 if pre else _modrinth_allowed(modrinth_version(current_id) if current_id else None, channel)
     prefs = LOADERS.get(kind, LOADERS["paper"])
     lrank = lambda v: min((prefs.index(l) for l in v.get("loaders", []) if l in prefs), default=len(prefs))
     best, order = {}, []  # some projects publish one version per loader under the same number
@@ -232,7 +233,7 @@ def _hangar_matches(mc, declared):
     return False
 
 
-def _hangar_list(ref, kind, mc=None):
+def _hangar_list(ref, kind, mc=None, pre=False):
     """Downloadable versions on the allowed channels, newest first, with mc_ok set."""
     slug, channel = split_channel(ref)
     ok_channels = {"release"} | ({channel} if channel else set())
@@ -241,7 +242,7 @@ def _hangar_list(ref, kind, mc=None):
     out = []
     for v in sorted(d.get("result", []), key=lambda v: v.get("createdAt") or "", reverse=True):
         chan = ((v.get("channel") or {}).get("name") or "Release").lower()
-        if not config.ALLOW_PRERELEASE and chan not in ok_channels:
+        if not (config.ALLOW_PRERELEASE or pre) and chan not in ok_channels:
             continue
         declared = (v.get("platformDependencies") or {}).get(plat, [])
         dl = (v.get("downloads") or {}).get(plat) or {}
@@ -266,8 +267,8 @@ def hangar_latest(ref, kind, mc=None):
     return next((i for i in _hangar_list(ref, kind, mc) if i["mc_ok"] is not False), None)
 
 
-def hangar_versions(ref, kind, mc=None, current_id=None, n=5):
-    return _hangar_list(ref, kind, mc)[:n]
+def hangar_versions(ref, kind, mc=None, current_id=None, n=5, pre=False):
+    return _hangar_list(ref, kind, mc, pre)[:n]
 
 
 # ---------------------------------------------------------------- SpigotMC via Spiget
@@ -336,15 +337,18 @@ def geyser_latest(project, kind, mc=None):
 
 # ---------------------------------------------------------------- GitHub releases
 
-def _github_list(ref):
-    """ref = 'owner/repo' or 'owner/repo:regex' (regex picks the asset, default first .jar)."""
+def _github_list(ref, pre=False):
+    """ref = 'owner/repo' or 'owner/repo:regex' (regex picks the asset, default first .jar), optionally
+    with @beta to follow pre-releases."""
+    ref, channel = split_channel(ref)
+    pre = pre or bool(channel) or config.ALLOW_PRERELEASE
     repo, _, rx = ref.partition(":")
     h = {"Authorization": "Bearer " + config.GITHUB_TOKEN} if config.GITHUB_TOKEN else None
     rels = net.get_json(f"https://api.github.com/repos/{repo}/releases?per_page=10", TTL, h) or []
     pat = re.compile(rx or r"\.jar$", re.I)
     out = []
     for r in rels:
-        if r.get("draft") or (r.get("prerelease") and not config.ALLOW_PRERELEASE):
+        if r.get("draft") or (r.get("prerelease") and not pre):
             continue
         a = next((a for a in r.get("assets", []) if pat.search(a["name"])), None)
         if a:
@@ -363,8 +367,8 @@ def github_latest(ref, kind=None, mc=None):
     return rels[0] if rels else None
 
 
-def github_versions(ref, kind=None, mc=None, current_id=None, n=5):
-    return _github_list(ref)[:n]
+def github_versions(ref, kind=None, mc=None, current_id=None, n=5, pre=False):
+    return _github_list(ref, pre)[:n]
 
 
 # ---------------------------------------------------------------- LuckPerms (luckperms.net)
@@ -458,10 +462,19 @@ VERSION_LISTS = {
 }
 
 
+# Sources whose lists can include pre-releases on request.
+PRE_CAPABLE = {"modrinth", "hangar", "github"}
+
+
 def versions(source, ref, kind, mc, current_id=None, n=5):
+    """Versions to offer, newest first. When a project publishes only pre-releases (betas, snapshots),
+    those are offered rather than nothing; each carries its channel so the UI can say so."""
     fn = VERSION_LISTS.get(source)
     if fn:
-        return fn(ref, kind, mc, current_id, n)
+        vs = fn(ref, kind, mc, current_id, n)
+        if not vs and source in PRE_CAPABLE:
+            vs = fn(ref, kind, mc, current_id, n, pre=True)
+        return vs
     c = latest(source, ref, kind, mc, current_id)
     return [dict(c, key=c["version"], mc_ok=None)] if c else []
 

@@ -686,7 +686,8 @@ async function openInstall(gi, ri){
   const pick = Math.max(0, vs.findIndex(o=>o.mc_ok!==false));
   const on = Object.fromEntries((r.installed_on||[]).map(x=>[x.id, x.file]));
   state.install = {r, vs, per, on};
-  $("#dlgBody").innerHTML = head + `<div class="mut small">From ${esc(store)}</div>
+  const preNote = main.only_pre ? `<div class="small" style="margin-top:6px">⚠ ${esc(store)} only has pre-release versions of this (${esc(vs[0].channel||"beta")}). Craftsmith offers them because there's nothing else, and keeps it on that channel for updates.</div>` : "";
+  $("#dlgBody").innerHTML = head + `<div class="mut small">From ${esc(store)}</div>${preNote}
     <div class="row" style="margin-top:12px"><label>Version <select id="iver" onchange="installRows()">${vs.map((o,k)=>
       `<option value="${k}" ${k===pick?"selected":""}>${esc(verLabel(o,mainSrv,isProxy(mainSrv)))}</option>`).join("")}</select></label></div>
     <div id="inews" class="small" style="margin-top:8px"></div>

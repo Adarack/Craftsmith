@@ -923,6 +923,44 @@ class TestForwarding(unittest.TestCase):
             checks.compare("../etc", dirs)
 
 
+
+class TestPreReleaseOnly(unittest.TestCase):
+    """A project that only ever publishes betas/snapshots is offered rather than nothing."""
+
+    def _mr(self, vtype):
+        return {"id": "v1", "project_id": "P", "version_number": "0.11.1", "version_type": vtype,
+                "loaders": ["paper"], "game_versions": ["26.2"], "date_published": "2026-08-15",
+                "files": [{"primary": True, "url": "https://x/a.jar", "filename": "a.jar", "hashes": {"sha1": "0"}}],
+                "dependencies": []}
+
+    def setUp(self):
+        self.saved = net.get_json, sources.config.ALLOW_PRERELEASE
+        sources.config.ALLOW_PRERELEASE = False
+
+    def tearDown(self):
+        net.get_json, sources.config.ALLOW_PRERELEASE = self.saved
+
+    def test_modrinth_betas_only(self):
+        net.get_json = lambda url, ttl=None, h=None: [self._mr("beta")]
+        vs = sources.versions("modrinth", "coreprotect-additions", "paper", "26.3")
+        self.assertEqual([v["version"] for v in vs], ["0.11.1"])
+        self.assertEqual(vs[0]["channel"], "beta")
+        self.assertFalse(vs[0]["mc_ok"])
+
+    def test_modrinth_release_hides_betas(self):
+        rel = dict(self._mr("release"), id="v0", version_number="0.10")
+        net.get_json = lambda url, ttl=None, h=None: [self._mr("beta"), rel]
+        self.assertEqual([v["version"] for v in sources.versions("modrinth", "x", "paper", "26.2")], ["0.10"])
+
+    def test_github_prereleases_only(self):
+        rels = [{"tag_name": "v2-beta", "prerelease": True, "assets": [{"name": "p.jar", "browser_download_url": "https://x/p.jar"}]}]
+        net.get_json = lambda url, ttl=None, h=None: rels
+        vs = sources.versions("github", "o/r", "paper", "26.2")
+        self.assertEqual([(v["version"], v["channel"]) for v in vs], [("v2-beta", "beta")])
+        self.assertEqual([v["version"] for v in sources.github_versions("o/r@beta")], ["v2-beta"])
+        self.assertEqual(sources.github_versions("o/r"), [])
+
+
 class TestHandlerNames(unittest.TestCase):
     def test_no_local_shadows_a_module(self):
         """A local variable named like an imported module makes every use of that module in the same

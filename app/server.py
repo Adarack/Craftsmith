@@ -494,7 +494,8 @@ class H(BaseHTTPRequestHandler):
                             d.setdefault("title", titles.get(d["ref"]))
                 except Exception:
                     pass
-            return self._send(200, {"versions": vs, "kind": kind, "mc": mc, "running": o.get("running")})
+            only_pre = bool(vs) and all(v.get("channel") not in (None, "release") for v in vs)
+            return self._send(200, {"versions": vs, "kind": kind, "mc": mc, "running": o.get("running"), "only_pre": only_pre})
         if path == "/api/queue" and method == "GET":
             sched = settings.get()["schedule"]
             nxt = next_scheduled(sched, datetime.datetime.now())

@@ -826,7 +826,11 @@ def _apply(jid, server, req, log):
             log(f"Installed {d['name']} {c['version']} as plugins/{fname}")
             # keep updating it from where it came from (built-in sources already know their plugins)
             if d["name"].lower() not in sources.KNOWN and d["name"].lower() not in store.links():
-                store.set_link(d["name"], spec["source"], spec["ref"])
+                ref = spec["ref"]
+                # installed from a pre-release channel: keep following it, or updates would find nothing
+                if c.get("channel") not in (None, "release") and "@" not in ref and spec["source"] in sources.PRE_CAPABLE:
+                    ref = f"{ref}@{c['channel']}"
+                store.set_link(d["name"], spec["source"], ref)
         if exp_items or exp_rm:
             ed = _exp_dir(sdir)
             manifest["expansions"], manifest["expansions_removed"] = [], []
