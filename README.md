@@ -1,9 +1,9 @@
 # Craftsmith
 
 A web app that manages Minecraft server and plugin versions for servers run by
-[Crafty Controller 4](https://craftycontrol.com/). It checks what's installed, finds what's newer, and
-tells you whether a Minecraft version jump will break any plugins. It also applies updates safely
-through Crafty: backup, stop, swap, start, then a check of the log.
+[Crafty Controller 4](https://craftycontrol.com/) or [AMP](https://cubecoders.com/AMP). It checks what's
+installed, finds what's newer, and tells you whether a Minecraft version jump will break any plugins. It
+also applies updates safely through the panel: backup, stop, swap, start, then a check of the log.
 
 It exists because "click Update" can jump a server to a new Minecraft version that half its plugins
 don't support yet. The world gets upgraded on the first start and can't be downgraded.
@@ -152,7 +152,27 @@ don't support yet. The world gets upgraded on the first start and can't be downg
 
 It never changes anything on its own. Every change is a job you click.
 
-## Setup
+## Setup with AMP
+
+1. **Make an AMP user for Craftsmith.** In the main panel (ADS): *Configuration → Role Management*, create
+   a role that can start, stop and restart instances, use the console, change settings (for the version
+   setting) and take, list and restore backups. Create a user `craftsmith` with only that role.
+2. **Run Craftsmith on the AMP host**, with AMP's instances folder (`/home/amp/.ampdata/instances`) mounted
+   at `/amp/instances` and the container running as AMP's user (so swapped jars keep their owner):
+
+   ```env
+   AMP_URL=http://<amp-host>:8080
+   AMP_USERNAME=craftsmith
+   AMP_PASSWORD=<password>
+   ```
+
+   Craftsmith lists the panel's Minecraft instances and reads each one's settings and files from the
+   mounted folder. Backups before a change are AMP backups (titled "Craftsmith"); AMP's own backup
+   settings decide how many are kept. After a server jar change Craftsmith sets AMP's version setting
+   (e.g. *SpecificPaperVersion*) to the installed version, so AMP's Update button can't pull another one.
+   Keep the instance's startup mode off *Update Application*, or AMP updates the jar itself on start.
+
+## Setup with Crafty
 
 1. **Make a Crafty account for Craftsmith.** Don't use a superuser. Crafty's *superMFA* setting blocks
    superuser credentials that didn't log in with MFA.
@@ -187,7 +207,11 @@ There's no login in the app. Put it behind your reverse proxy's authentication.
 
 | Variable | Default | |
 |---|---|---|
-| `CRAFTY_URL`, `CRAFTY_TOKEN` | | Crafty API (required) |
+| `PANEL` | `amp` if `AMP_URL` is set, else `crafty` | Which panel runs the servers |
+| `AMP_URL`, `AMP_USERNAME`, `AMP_PASSWORD` | | AMP main panel (ADS) login |
+| `AMP_INSTANCES` | `/amp/instances` | Where AMP's instances folder is mounted |
+| `AMP_VERIFY_TLS` | `true` | |
+| `CRAFTY_URL`, `CRAFTY_TOKEN` | | Crafty API |
 | `CRAFTY_VERIFY_TLS` | `false` | Crafty uses a self-signed certificate by default |
 | `CRAFTY_BACKUP_NAME` | | Which Crafty backup to run (default: Crafty's default backup) |
 | `CHECK_INTERVAL_HOURS` | `12` | Background check |

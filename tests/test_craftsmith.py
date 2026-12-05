@@ -9,7 +9,7 @@ os.environ["DATA_DIR"] = os.path.join(TMP, "data")
 os.makedirs(os.environ["DATA_DIR"], exist_ok=True)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
 
-import addons, checks, crafty, dlcache, files, housekeeping, inventory, jobs, net, planner, rehearse, server, settings, sources, store  # noqa: E402
+import addons, amp, checks, config, crafty, dlcache, files, housekeeping, inventory, jobs, net, planner, rehearse, server, settings, sources, store  # noqa: E402
 
 SID = "11111111-2222-3333-4444-555555555555"
 
@@ -1065,6 +1065,118 @@ class TestHandlerNames(unittest.TestCase):
             checks.forwarding, checks.bedrock = saved
         self.assertEqual([c for c, _ in sent], [200, 200, 200, 200])
         self.assertEqual(sent[-1][1]["accepted"], [])
+
+
+class TestAmp(unittest.TestCase):
+    """The AMP backend against a fake AMP API (amp._post) and a fake instances folder."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(dir=TMP)
+        idir = os.path.join(self.root, "MCSurv01")
+        os.makedirs(os.path.join(idir, "Minecraft"))
+        os.makedirs(os.path.join(idir, "Backups"))
+        with open(os.path.join(idir, "MinecraftModule.kvp"), "w") as f:
+            f.write("Minecraft.ServerPath=./Minecraft/\nMinecraft.ServerType=Paper_Spigot\nMinecraft.ServerJAR=paper.jar\n"
+                    "Minecraft.PortNumber=25567\n")
+        with open(os.path.join(idir, "AMPConfig.conf"), "w") as f:
+            f.write("AMP.AppStartupMode=DoNothing\n")
+        self.saved = {k: getattr(config, k) for k in ("AMP_URL", "AMP_USERNAME", "AMP_PASSWORD", "AMP_INSTANCES", "BACKUP_TIMEOUT")}
+        config.AMP_URL, config.AMP_USERNAME, config.AMP_PASSWORD, config.AMP_INSTANCES = "http://amp", "cs", "pw", self.root
+        self.saved_post, self.saved_sleep = amp._post, amp.time.sleep
+        amp._sessions.clear()
+        amp.time.sleep = lambda s: None
+        self.calls, self.logins, self.state, self.backups, self.expire_once = [], 0, 20, [], False
+
+        def post(iid, method, body):
+            self.calls.append((iid, method, body))
+            if method == "Core/Login":
+                self.logins += 1
+                return {"success": True, "sessionID": f"s{self.logins}"}
+            if self.expire_once:
+                self.expire_once = False
+                return {"Title": "Unauthorized Access", "Message": "session expired", "StackTrace": ""}
+            if method == "ADSModule/GetInstances":
+                return [{"AvailableInstances": [
+                    {"InstanceID": "ads", "InstanceName": "ADS01", "Module": "ADS", "Running": True},
+                    {"InstanceID": "i1", "InstanceName": "MCSurv01", "FriendlyName": "Survival", "Module": "Minecraft", "Running": True}]}]
+            if method == "Core/GetStatus":
+                return {"State": self.state, "Uptime": "1:02:00:00", "Metrics": {"Active Users": {"RawValue": 3}}}
+            if method == "LocalFileBackupPlugin/GetBackups":
+                return list(self.backups)
+            if method == "LocalFileBackupPlugin/TakeBackup":
+                self.backups.insert(0, {"Id": "bk2", "Name": "Craftsmith", "Timestamp": "2026-12-05T11:00:00.1234567Z", "TotalSizeBytes": 2048})
+                return {"Status": True}
+            if method == "Core/GetUpdates":
+                return {"Tasks": []}
+            return {"Status": True}
+        amp._post = post
+
+    def tearDown(self):
+        amp._post, amp.time.sleep = self.saved_post, self.saved_sleep
+        for k, v in self.saved.items():
+            setattr(config, k, v)
+        amp._sessions.clear()
+
+    def test_servers_read_from_amp_and_kvp(self):
+        s = amp.servers()
+        self.assertEqual(len(s), 1)  # the ADS itself isn't a server
+        s = s[0]
+        self.assertEqual((s["server_id"], s["server_name"], s["executable"], s["type"], s["server_port"], s["auto_start"]),
+                         ("i1", "Survival", "paper.jar", "minecraft-java", 25567, False))
+        self.assertEqual(s["path"], os.path.join(self.root, "MCSurv01", "Minecraft"))
+
+    def test_status_players_and_stopped_states(self):
+        st = amp.stats("i1")
+        self.assertTrue(st["running"])
+        self.assertEqual(st["online"], 3)
+        self.assertTrue(st["started"])
+        for state in (0, 50, 100):  # stopped, sleeping, failed
+            self.state = state
+            self.assertFalse(amp.is_running("i1"))
+            self.assertEqual(amp.players("i1"), 0)
+
+    def test_logs_in_again_when_the_session_expires(self):
+        amp.command("i1", "say hi")
+        self.expire_once = True
+        amp.command("i1", "say again")
+        sent = [b["message"] for _, m, b in self.calls if m == "Core/SendConsoleMessage"]
+        self.assertEqual(sent, ["say hi", "say again", "say again"])  # refused once, sent again after logging in
+        self.assertEqual(self.logins, 2)
+
+    def test_update_url_sets_amps_version(self):
+        r = amp.set_update_url("i1", "https://fill-data.papermc.io/v1/objects/abc/paper-26.3-273.jar")
+        self.assertEqual(r, {"node": "MinecraftModule.Minecraft.SpecificPaperVersion", "value": "26.3"})
+        with self.assertRaises(crafty.CraftyError):
+            amp.set_update_url("i1", "https://example.com/server.jar")
+
+    def test_backup_and_restore(self):
+        self.backups = [{"Id": "bk1", "Name": "Nightly", "Timestamp": "2026-12-04T03:00:00.5Z", "TotalSizeBytes": 1024}]
+        bid, label = amp.run_backup("i1", lambda m: None)
+        self.assertEqual(bid, "amp")
+        self.assertTrue(label.endswith("~ bk2"))
+        files = amp.backup_files("i1", "amp")
+        self.assertEqual(files[0], label)  # newest first
+        self.assertRegex(label, r"^2026-12-0[45]_\d\d-00-00 Craftsmith ~ bk2$")
+        amp.restore_backup("i1", "amp", files[1])
+        self.assertIn(("i1", "LocalFileBackupPlugin/RestoreBackup"), [(i, m) for i, m, _ in self.calls])
+        body = [b for _, m, b in self.calls if m == "LocalFileBackupPlugin/RestoreBackup"][0]
+        self.assertEqual(body["BackupId"], "bk1")
+
+    def test_backup_file_is_found_by_amps_naming(self):
+        os.makedirs(os.path.join(self.root, "MCSurv01", "Backups"), exist_ok=True)
+        z = os.path.join(self.root, "MCSurv01", "Backups", "20261205-221910-1a2b3c4d5e6f40718293a4b5c6d7e8f9.zip")
+        open(z, "wb").close()
+        amp.servers()
+        self.assertEqual(amp._backup_zip("i1", {"Id": "1a2b3c4d-5e6f-4071-8293-a4b5c6d7e8f9"}), z)
+        self.assertIsNone(amp._backup_zip("i1", {"Id": "00000000-0000-0000-0000-000000000000"}))
+
+    def test_start_reports_a_server_waiting_for_input(self):
+        self.state = 80
+        with self.assertRaisesRegex(crafty.CraftyError, "EULA"):
+            amp.start("i1", lambda m: None)
+        self.state = 20
+        amp.start("i1", lambda m: None)
+        self.assertEqual([m for _, m, _ in self.calls].count("Core/Start"), 2)
 
 
 def tearDownModule():

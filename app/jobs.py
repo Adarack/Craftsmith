@@ -781,12 +781,12 @@ def _apply(jid, server, req, log):
                                       "from": f"{p['jar'].get('project')} {p['jar'].get('version')} build {p['jar'].get('build')}",
                                       "to": f"{srv['project']} {srv['version']} build {srv['build']}"}
             log(f"Server jar: {manifest['server_jar']['from']} -> {manifest['server_jar']['to']}")
-            if settings.get().get("pin_update_url") and not req.get("_progress"):
+            if (settings.get().get("pin_update_url") or config.PANEL == "amp") and not req.get("_progress"):
                 try:
                     crafty.set_update_url(sid, srv["url"])
-                    log("Pointed Crafty's Update button at this exact build")
+                    log(f"Pointed {config.PANEL_NAME}'s Update button at this {'version' if config.PANEL == 'amp' else 'exact build'}")
                 except Exception as e:
-                    log(f"Couldn't point Crafty's Update button at the new build: {e}")
+                    log(f"Couldn't point {config.PANEL_NAME}'s Update button at the new build: {e}")
         _snapshot_configs(sdir, [x for x, _, _ in items], rb, manifest, log)
         for x, c, new_name in items:
             path = os.path.join(sdir, "plugins", x["file"])

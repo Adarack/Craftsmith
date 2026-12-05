@@ -398,7 +398,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/healthz":
             return self._send(200, {"ok": True})
         if method == "GET" and path == "/api/status":
-            st = {"version": config.VERSION, "crafty": crafty.configured(), "last_check": store.kv_get("last_check"),
+            st = {"version": config.VERSION, "panel": config.PANEL_NAME, "crafty": crafty.configured(), "last_check": store.kv_get("last_check"),
                   "interval_hours": config.CHECK_INTERVAL_HOURS, "prerelease": config.ALLOW_PRERELEASE}
             if crafty.configured():
                 try:

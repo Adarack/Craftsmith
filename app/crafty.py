@@ -1,4 +1,4 @@
-"""Crafty Controller 4 API client (v2 API)."""
+"""The server panel: Crafty Controller 4 (v2 API) here, or AMP when PANEL=amp (see the end of this file)."""
 import json, os, random, shutil, time, zipfile
 
 import config, net, settings
@@ -328,3 +328,14 @@ def stop(sid, log=print, progress=None):
 def start(sid, log=print):
     log("Starting the server")
     action(sid, "start_server")
+
+
+# With PANEL=amp the functions above are replaced by AMP's (amp.py), so every caller of crafty.* works
+# with either panel. CraftyError stays the one error type.
+def _use(mod):
+    for n in mod.EXPORTS:
+        globals()[n] = getattr(mod, n)
+
+
+if config.PANEL == "amp":
+    import amp  # noqa: F401  amp.py calls _use() once it has loaded, whichever module was imported first

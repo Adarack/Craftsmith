@@ -120,6 +120,7 @@ async function api(path, body){
   if(!r.ok) throw new Error(j.error||r.statusText);
   return j;
 }
+let PANEL = "Crafty";  // the server panel, from /api/status
 let state = {servers:[], sel:null, plan:null, target:null,
   addons:{q:"", source:"all", res:null, loading:false, error:null, sid:null, targets:null, followSel:true}};
 const TABS = {updates:"Updates & versions", addons:"Add-ons", files:"Files", queue:"Queue", settings:"Settings"};
@@ -165,9 +166,10 @@ const SOURCE_HINT = {
 async function loadStatus(){
   const s = await api("/api/status");
   $("#ver").textContent = "v"+s.version;
+  PANEL = s.panel || "Crafty";
   $("#last").textContent = "Last check: "+ago(s.last_check);
-  if(!s.crafty) $("#detail").innerHTML = `<div class="card bad">Set CRAFTY_URL and CRAFTY_TOKEN to connect to Crafty.</div>`;
-  else if(s.crafty_ok===false) $("#detail").innerHTML = `<div class="card bad">Can't reach Crafty: ${esc(s.crafty_error)}</div>`;
+  if(!s.crafty) $("#detail").innerHTML = `<div class="card bad">${PANEL==="AMP"?"Set AMP_URL, AMP_USERNAME and AMP_PASSWORD to connect to AMP.":"Set CRAFTY_URL and CRAFTY_TOKEN to connect to Crafty."}</div>`;
+  else if(s.crafty_ok===false) $("#detail").innerHTML = `<div class="card bad">Can't reach ${PANEL}: ${esc(s.crafty_error)}</div>`;
   return s;
 }
 async function loadServers(){
@@ -188,7 +190,7 @@ async function loadServers(){
       <b><span class="dot ${s.running?"on":s.running===false?"off":""}"></span>${esc(s.name)}</b>
       <span class="mut small">${bits.join(" · ")||"not checked yet"}</span><div class="row" style="margin-top:4px">${tags.join("")}</div>
       ${active(s.job)?bar(s.job):""}</button>`;
-  }).join("") || `<div class="card empty">No Java servers in Crafty.</div>`;
+  }).join("") || `<div class="card empty">No Java servers in ${PANEL}.</div>`;
   $("#last").textContent = "Last check: "+ago(r.last_check);
   const busy = r.servers.some(s=>active(s.job));
   clearTimeout(state.poll);
@@ -248,8 +250,8 @@ function render(){
       <span class="mut small">${esc(su.channel||"")} · ${esc((su.time||"").slice(0,10))}</span>
       ${su.changes&&su.changes.length?`<ul class="msgs mut small">${su.changes.map(c=>`<li>${esc(c)}</li>`).join("")}</ul>`:""}</div>`
       :`<div class="ok small" style="margin-top:6px">${j.build?"Newest build for "+esc(p.target)+".":""}</div>`}
-    ${p.build_url?(p.update_url_pinned?`<div class="mut small" style="margin-top:6px">Crafty's Update button is pinned to this build.</div>`
-      :`<div class="row small" style="margin-top:6px"><span class="mut">Crafty's Update button: ${p.update_url?`<span class="v">${esc(p.update_url.length>70?p.update_url.slice(0,70)+"…":p.update_url)}</span>`:"not set"}</span>
+    ${p.build_url?(p.update_url_pinned?`<div class="mut small" style="margin-top:6px">${PANEL}'s Update button is pinned to this build.</div>`
+      :`<div class="row small" style="margin-top:6px"><span class="mut">${PANEL}'s Update button: ${p.update_url?`<span class="v">${esc(p.update_url.length>70?p.update_url.slice(0,70)+"…":p.update_url)}</span>`:"not set"}</span>
         <button onclick="pinUpdate()">Pin it to this build</button></div>`):""}
     ${p.mc_change?`<div class="warn" style="margin-top:6px"><b>Minecraft ${esc(j.mc)} → ${esc(p.target)}.</b> The world gets upgraded on first start and can't go back without restoring the backup.</div>`:""}
     ${msgs(p.hard_blockers,"bad")}${msgs(p.blockers,"bad")}${msgs(p.warnings,"warn")}
@@ -282,7 +284,7 @@ function render(){
           <a href="#" class="bad" onclick="disable('${esc(x.file)}');return false">disable</a></td></tr>`;}).join("")}
     </tbody></table>
     <div class="applybar row">
-      <label><input type="checkbox" id="optBackup" checked> Crafty backup first</label>
+      <label><input type="checkbox" id="optBackup" checked> ${PANEL} backup first</label>
       ${p.blockers&&p.blockers.length&&p.mc_change?`<label class="bad"><input type="checkbox" id="optForce"> Go ahead despite the blockers</label>`:""}
       <span style="flex:1"></span>
       <span id="queuedNote" class="ok small"></span>
@@ -290,7 +292,7 @@ function render(){
       <button id="queueBtn" onclick="queueApply()">Add to queue</button>
       <button class="pri" id="applyBtn" onclick="apply()">Apply selected</button>
     </div>
-    <div class="mut small">Apply = download + verify → Crafty backup → stop → swap (old files kept for rollback) → start → read the log.
+    <div class="mut small">Apply = download + verify → ${PANEL} backup → stop → swap (old files kept for rollback) → start → read the log.
       A version picked under <i>Install version</i> replaces that row's update.</div>
   </div>
 
@@ -440,7 +442,7 @@ async function applyForReal(id){
   const j = await api(`/api/jobs/${id}`), q = Object.assign({}, j.request||{});
   Object.keys(q).forEach(k=>{ if(k.startsWith("_")||k==="allow_external_db") delete q[k]; });
   q.backup = true;
-  if(!confirm(`Apply the rehearsed change to the real ${j.server_name}?\n\nCrafty backup → stop → swap → start → log check, like Apply selected.`)) return;
+  if(!confirm(`Apply the rehearsed change to the real ${j.server_name}?\n\n${PANEL} backup → stop → swap → start → log check, like Apply selected.`)) return;
   try{ const r = await api(`/api/servers/${j.server_id}/apply`, q); if(r.job) showJob(r.job); }
   catch(e){ alert(e.message); }
 }
@@ -468,7 +470,7 @@ async function loadBedrock(){
     $("#bedrockCard").style.display = "";
     $("#bedrock").innerHTML = r.servers.map(x=>x.error?`<div class="bad">${esc(x.error)}</div>`:`<div style="margin:4px 0"><span class="dot ${x.running?"on":"off"}"></span><b>${esc(x.name)}</b>
       <span class="v">${esc(x.version||"?")}</span> ${x.behind?`<span class="pill acc">${esc(x.latest)} available</span>`:x.latest?`<span class="pill ok">current</span>`:""}</div>`).join("")
-      + `<div class="mut small">Read-only: update Bedrock servers in Crafty (back up first).</div>`;
+      + `<div class="mut small">Read-only: update Bedrock servers in ${PANEL} (back up first).</div>`;
   }catch(e){}
 }
 async function compareSettings(name){
@@ -485,7 +487,7 @@ async function compareSettings(name){
 }
 async function pinUpdate(){
   const p = state.plan;
-  if(!confirm(`Point Crafty's Update button for ${p.name} at the build that's installed now?\n\nThen clicking Update in Crafty can't jump to a newer Minecraft version. Craftsmith needs the Config permission in Crafty for this.`)) return;
+  if(!confirm(`Point ${PANEL}'s Update button for ${p.name} at the build that's installed now?\n\nThen clicking Update in ${PANEL} can't jump to a newer Minecraft version. Craftsmith needs permission to change ${PANEL}'s settings for this.`)) return;
   try{ await api(`/api/servers/${p.id}/pin-update`, {}); select(p.id); }
   catch(e){ alert(e.message); }
 }
@@ -696,7 +698,7 @@ async function openInstall(gi, ri){
     <div id="ideps" style="margin-top:8px"></div>
     <h3>Servers</h3><div id="irows"></div>
     <div style="margin-top:10px"><label><input type="checkbox" id="irestart" checked> Restart the running servers now so it loads (players are disconnected)</label></div>
-    <div><label><input type="checkbox" id="ibackup"> Crafty backup first</label></div>
+    <div><label><input type="checkbox" id="ibackup"> ${PANEL} backup first</label></div>
     <div class="mut small" style="margin-top:8px">Each server gets its own job, run one after another. Craftsmith checks the download is a plugin, that it isn't installed already, and that the plugins it needs are installed.
       It keeps checking ${esc(store)} for updates to it. Roll back in a server's History removes it again.</div>
     <div class="row" style="margin-top:12px"><button class="pri" id="ibtn" onclick="doInstall()">Install now</button>
@@ -773,7 +775,7 @@ function openRemove(i){
     ${srvs.map(s=>`<div style="padding:3px 0"><label><input type="checkbox" class="rsrv" value="${s.id}" checked>
       ${esc(s.name)} <span class="mut small">${esc(x.on[s.id].file)} · ${esc(x.on[s.id].version||"")} · ${s.running?"running":"stopped"}</span></label></div>`).join("")}
     <div style="margin-top:10px"><label><input type="checkbox" id="rrestart" checked> Restart the running ones now to unload it (players are disconnected)</label></div>
-    <div><label><input type="checkbox" id="rbackup"> Crafty backup first</label></div>
+    <div><label><input type="checkbox" id="rbackup"> ${PANEL} backup first</label></div>
     <div class="mut small" style="margin-top:8px">Each server gets its own job. The jars move to Craftsmith's data folder; put them back under Removed add-ons, or Roll back the job. Settings folders stay.
       Craftsmith won't remove a plugin another installed plugin needs.</div>
     <div class="row" style="margin-top:12px"><button class="danger" onclick="doRemove()">Remove now</button>
@@ -839,7 +841,7 @@ function renderQueue(){
     const backup = its.some(it=>it.kind==="apply" ? it.request.backup!==false : it.request.backup);
     const stops = its.some(it=>it.kind==="apply") ;
     const restart = stops || its.some(it=>it.request.restart);
-    return `${backup?"Crafty backup first":"no backup"} · ${stops?"stops and starts the server":restart?"restarts the server if it's running":"no restart (changes load at the next one)"}`;
+    return `${backup?PANEL+" backup first":"no backup"} · ${stops?"stops and starts the server":restart?"restarts the server if it's running":"no restart (changes load at the next one)"}`;
   };
   $("#detail").innerHTML = `
   <div class="card">
@@ -1012,7 +1014,10 @@ async function renderSettings(){
         :k==="disabled"&&a.bytes?`<span class="mut small">delete them under Add-ons → Removed add-ons</span>`:""}</td></tr>`;
   };
   $("#detail").innerHTML = `
-  <div class="card"><h2>Backups before changes</h2>
+  ${PANEL==="AMP"?`<div class="card"><h2>Backups before changes</h2>
+    <div class="mut small">Before each change Craftsmith takes an AMP backup of the server (titled "Craftsmith").
+      How many AMP keeps, and where it stores them, is set in AMP: the instance's <b>Backups</b> page.</div>
+  </div>`:`<div class="card"><h2>Backups before changes</h2>
     <div><label><input type="radio" name="bm" value="own" ${s.backup_mode==="own"?"checked":""}> Craftsmith's own Crafty backup config,</label>
       named <input type="text" id="bname" value="${esc(s.backup_name)}" style="width:140px">, keeping the newest
       <input type="number" id="bkeep" min="1" max="100" value="${s.backup_keep}" style="width:64px"></div>
@@ -1024,7 +1029,7 @@ async function renderSettings(){
     ${s.backup_mode==="own"&&(r.own_backups||[]).length?`<table style="margin-top:8px">${r.own_backups.map(b=>`<tr><td>${esc(b.name)}</td><td>${b.ok
       ?`<span class="pill ok">ready</span> <span class="mut small">keeps ${esc(b.keeps)}</span>`
       :`<span class="pill warn">uses the default backup</span> <span class="mut small">${esc(b.problem||"")}</span>`}</td></tr>`).join("")}</table>`:""}
-  </div>
+  </div>`}
   <div class="card"><h2>Warn players before a restart</h2>
     <div class="row">Count down for <input type="number" id="wsec" min="0" max="900" value="${s.warn_seconds}" style="width:80px"> seconds <span class="mut small">(0 = off; only when someone is online; stops early if everyone leaves)</span></div>
     <div class="row" style="margin-top:6px">Message <input type="text" id="wmsg" value="${esc(s.warn_message)}" style="flex:1"> <span class="mut small">{time} becomes "1 minute", "30 seconds"…</span></div>
@@ -1045,8 +1050,9 @@ async function renderSettings(){
   <div class="card"><h2>Accepted errors</h2><div id="acceptedList" class="small mut">Loading…</div></div>
   <div class="card"><h2>After a start</h2>
     <div class="row">Read the log again <input type="number" id="rchk" min="0" max="1440" value="${s.recheck_minutes}" style="width:80px"> minutes after a start <span class="mut small">(0 = off) for errors that only show once the server's been running</span></div>
-    <div style="margin-top:6px"><label><input type="checkbox" id="pinurl" ${s.pin_update_url?"checked":""}> Point Crafty's Update button at each new build Craftsmith installs</label>
-      <span class="mut small">(needs the Config permission on Craftsmith's Crafty role)</span></div>
+    ${PANEL==="AMP"?`<div class="mut small" style="margin-top:6px">AMP's version setting always follows the version Craftsmith installs, so AMP's Update button can't jump to another one.<input type="checkbox" id="pinurl" hidden ${s.pin_update_url?"checked":""}></div>`
+    :`<div style="margin-top:6px"><label><input type="checkbox" id="pinurl" ${s.pin_update_url?"checked":""}> Point Crafty's Update button at each new build Craftsmith installs</label>
+      <span class="mut small">(needs the Config permission on Craftsmith's Crafty role)</span></div>`}
   </div>
   <div class="card"><h2>Notifications</h2>
     <label><input type="checkbox" id="notify" ${s.notify_jobs?"checked":""} ${r.discord?"":"disabled"}> Post each job's result to Discord (changes made, failures, new log errors)</label>
@@ -1085,7 +1091,9 @@ async function loadAccepted(){
 async function saveSettings(){
   const bm = document.querySelector('input[name=bm]:checked');
   try{
-    await api("/api/settings", {backup_mode:bm?bm.value:"own", backup_name:$("#bname").value, backup_keep:+$("#bkeep").value,
+    const cfg = state.cfg || {};  // the backup fields only exist for Crafty
+    await api("/api/settings", {backup_mode:bm?bm.value:(cfg.backup_mode||"own"), backup_name:$("#bname")?$("#bname").value:cfg.backup_name,
+      backup_keep:$("#bkeep")?+$("#bkeep").value:cfg.backup_keep,
       warn_seconds:+$("#wsec").value, warn_message:$("#wmsg").value, warn_proxy_command:$("#wproxy").value,
       notify_jobs:$("#notify").checked, keep_rollbacks:+$("#krb").value, config_snapshot_mb:+$("#cmb").value,
       download_cache_hours:+$("#dlh").value, sandbox_server:$("#sbox").value, sandbox_skip:$("#sskip").value,
@@ -1237,7 +1245,7 @@ async function rollback(job, mcChanged){
   await run(api(`/api/servers/${state.plan.id}/rollback`,{job, force}));
 }
 async function restore(backup_id, file){
-  if(!confirm(`Restore Crafty backup ${file} over ${state.plan.name}?\n\nEverything since that backup (world changes included) is lost.`)) return;
+  if(!confirm(`Restore ${PANEL} backup ${file} over ${state.plan.name}?\n\nEverything since that backup (world changes included) is lost.`)) return;
   await run(api(`/api/servers/${state.plan.id}/restore`,{backup_id, file}));
 }
 async function hold(name, on){ await api(`/api/servers/${state.plan.id}/hold`,{name,on}); select(state.plan.id); }
@@ -1284,7 +1292,7 @@ async function showJob(id){
     ${r.perf&&r.perf.before?`<h3>Performance (spark, last minute)</h3><div class="small">${perfLine("Before",r.perf.before)}${r.perf.after?"<br>"+perfLine("10 min after",r.perf.after):"<br><span class='mut'>Measured again at the second log check.</span>"}
       ${r.perf.regressed?`<div class="bad">Slower: ${esc(r.perf.regressed)}</div>`:r.perf.after?`<div class="ok">No slowdown.</div>`:""}</div>`:""}
     ${j.kind==="rehearse"&&["done","done_with_errors"].includes(j.status)&&r.started?`<div class="row" style="margin-top:10px"><button class="pri" onclick="applyForReal(${j.id})">Apply for real on ${esc(j.server_name)}</button>
-      <span class="mut small">Runs the same change on the real server, with a Crafty backup first.</span></div>`:""}`;
+      <span class="mut small">Runs the same change on the real server, with a ${PANEL} backup first.</span></div>`:""}`;
   if(!$("#dlg").open) $("#dlg").showModal();
   const pre = $("#dlgBody pre"); pre.scrollTop = pre.scrollHeight;
   if(["queued","running"].includes(j.status)) jobTimer = setTimeout(()=>{ if($("#dlg").open) showJob(id); }, 2500);

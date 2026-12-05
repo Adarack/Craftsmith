@@ -20,6 +20,19 @@ VERSION = os.environ.get("APP_VERSION", "dev")
 PORT = _int("PORT", 8585)
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 
+# Which panel runs the servers: "crafty" (Crafty Controller 4) or "amp" (CubeCoders AMP). Defaults to
+# amp when AMP_URL is set.
+# AMP: Craftsmith logs in to AMP's main panel (ADS) with a user whose role can start/stop instances, use
+# the console and take/restore backups. Mount AMP's instances folder (…/.ampdata/instances) at
+# AMP_INSTANCES and run Craftsmith as AMP's user, so swapped jars keep their owner.
+AMP_URL = (os.environ.get("AMP_URL") or "").rstrip("/")
+AMP_USERNAME = os.environ.get("AMP_USERNAME", "")
+AMP_PASSWORD = os.environ.get("AMP_PASSWORD", "")
+AMP_VERIFY_TLS = _bool("AMP_VERIFY_TLS", True)
+AMP_INSTANCES = (os.environ.get("AMP_INSTANCES") or "/amp/instances").rstrip("/")
+PANEL = (os.environ.get("PANEL") or ("amp" if AMP_URL else "crafty")).strip().lower()
+PANEL_NAME = "AMP" if PANEL == "amp" else "Crafty"
+
 # Crafty Controller API. Use an API key of a NON-superuser Crafty account: Crafty's
 # "superMFA" setting blocks superuser credentials that didn't log in with MFA.
 CRAFTY_URL = (os.environ.get("CRAFTY_URL") or "").rstrip("/")
