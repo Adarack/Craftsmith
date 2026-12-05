@@ -748,7 +748,8 @@ def main():
     jobs.start_worker()
     threading.Thread(target=queue_scheduler, daemon=True, name="queue-scheduler").start()
     threading.Thread(target=scheduler, daemon=True, name="scheduler").start()
-    print(f"Craftsmith {config.VERSION} on :{config.PORT} (Crafty: {config.CRAFTY_URL or 'not set'})", flush=True)
+    panel_url = config.AMP_URL if config.PANEL == "amp" else config.CRAFTY_URL
+    print(f"Craftsmith {config.VERSION} on :{config.PORT} ({config.PANEL_NAME}: {panel_url or 'not set'})", flush=True)
     ThreadingHTTPServer(("0.0.0.0", config.PORT), H).serve_forever()
 
 
